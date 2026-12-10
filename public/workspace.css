@@ -230,7 +230,7 @@
   content: "";
 }
 
-.app-catalog { --catalog-columns: minmax(0, 1fr) minmax(76px, .38fr) 54px 88px; padding-inline: 12px; }
+.app-catalog { --catalog-columns: minmax(0, 1fr) minmax(76px, .38fr) 54px 154px; padding-inline: 12px; }
 .catalog-head, .app-row {
   display: grid;
   align-items: center;
@@ -349,10 +349,12 @@
 .app-state.disabled { color: var(--muted); }
 .app-state.disabled::before { background: #73757d; }
 .app-revision { color: var(--ink); font-size: .89rem; font-variant-numeric: tabular-nums; }
-.app-actions { display: flex; justify-content: center; }
+.app-actions { display: flex; justify-content: center; gap: 6px; }
 .app-actions .button { min-height: 36px; min-width: 71px; padding-inline: 8px; font-size: .78rem; }
 .app-actions .launch-app { border-color: #ffffff61; background: transparent; color: var(--ink); }
 .app-actions .launch-app:hover { border-color: var(--gold); color: var(--gold); }
+.copy-app-link:disabled { cursor: not-allowed; }
+.clipboard-buffer { position: fixed; inset: 0 auto auto 0; width: 1px; height: 1px; padding: 0; opacity: 0; pointer-events: none; }
 
 .app-inspector { display: none; padding: clamp(14px, 1.5vw, 24px); }
 .inspector-heading { display: flex; align-items: center; gap: 12px; min-height: 46px; margin: 0 0 14px; }
@@ -539,11 +541,16 @@
   .app-identity .app-select { padding-block: 3px; }
   .app-row .app-state { grid-column: 2; grid-row: 2; align-self: start; font-size: .75rem; }
   .app-row .app-revision, .app-owner { display: none; }
-  .app-actions { grid-column: 3; grid-row: 1 / 3; }
+  .app-actions { grid-column: 3; grid-row: 1 / 3; justify-content: flex-end; }
   .app-actions .button { min-height: 44px; min-width: 57px; }
   .app-row[data-selected=true] { border-bottom-color: #ffffff16; border-radius: 0; background: none; box-shadow: none; }
   .app-row:last-child { border-bottom-color: transparent; }
   .empty { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .empty-art { width: 122px; height: 91px; justify-self: start; }
   .empty-art::after { top: 5px; }
+}
+
+@media (max-width: 350px) {
+  .app-row { grid-template-columns: 36px minmax(0, 1fr); }
+  .app-actions { grid-column: 2; grid-row: 3; justify-content: flex-start; }
 }

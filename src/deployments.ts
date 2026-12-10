@@ -145,10 +145,10 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     return settings.shareUrl ? new URL(`/${slug}`, settings.shareUrl).href : isolatedAppUrl(slug);
   }
 
-  function publicAppUrl(slug: string): string | null {
+  function publicApp(slug: string) {
     if (!validSlug.test(slug)) return null;
     const row = bySlug.get(slug) as Row | undefined;
-    return row?.enabled === 1 ? isolatedAppUrl(slug) : null;
+    return row?.enabled === 1 ? { name: row.name, url: isolatedAppUrl(slug) } : null;
   }
 
   function app(slug: string): Row {
@@ -434,7 +434,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
   return {
     list: (actor: Actor) => (all.all() as Row[]).map(row => present(actor, row)),
     get: (actor: Actor, slug: string) => present(actor, app(slug)),
-    publicAppUrl,
+    publicApp,
     icon,
     stage,
     stageHtml,
