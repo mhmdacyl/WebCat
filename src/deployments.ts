@@ -387,6 +387,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
       : '';
     const slug = longHostSlugs.get(label) ?? (label.length <= maxShortSlugLength && validSlug.test(label) ? label : undefined);
     const row = slug === undefined ? undefined : bySlug.get(slug) as Row | undefined;
+    if (row) response.locals.activity = { event: 'App request failed', app: row.slug, failuresOnly: true };
     if (!row || row.enabled !== 1) {
       if (!row && slug !== undefined && reservedSlug.get(slug)) {
         response.set('Clear-Site-Data', '"cache", "storage"');
@@ -457,6 +458,9 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
 
 function sendAsset(response: Response, root: string, file: string, revision: string, next: (error?: unknown) => void) {
   const mappedType = mime.lookup(file);
+  if (mappedType === 'text/html' && response.req.method === 'GET') {
+    response.locals.activity = { event: 'Open app', app: response.locals.activity.app };
+  }
   const contentType = extname(file).toLowerCase() === '.webmanifest' ? 'application/manifest+json' : mime.contentType(mappedType || '') || 'application/octet-stream';
   const fileKey = createHash('sha256').update(file).digest('hex').slice(0, 16);
   response.set({ 'Content-Type': contentType, 'Cache-Control': 'no-cache', ETag: `"${revision}-${fileKey}"` });

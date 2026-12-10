@@ -1,6 +1,7 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { Router, type Request, type Response } from 'express';
+import { activityEvent } from './activity.js';
 import { browserOnly, noStore } from './http.js';
 
 export type Actor = { id: number; username: string; role: 'owner' | 'member' };
@@ -237,6 +238,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
 
   function requireActor(request: Request, response: Response, ownerOnly = false) {
     const actor = getSession(request);
+    response.locals.actor = actor;
     if (!actor) error(response, 401, 'Sign in to continue.');
     else if (ownerOnly && actor.role !== 'owner') error(response, 403, 'Only the Owner can manage users.');
     else return actor;
@@ -249,7 +251,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     response.json({ user: getSession(request), setupRequired: !hasOwner() });
   });
 
-  router.post('/setup', safeMutation, async (request, response) => {
+  router.post('/setup', activityEvent('Create Owner'), safeMutation, async (request, response) => {
     if (hasOwner()) return error(response, 409, 'WebCat already has an Owner.');
     if (!options.setupKey) return error(response, 503, 'Set the first-run setup key in the server configuration.');
     if (!checkAttempt(request, response)) return;
@@ -270,10 +272,11 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     `).get(username, hash) as Actor | undefined;
     if (!user) return error(response, 409, 'WebCat already has an Owner.');
     issueSession(request, response, user.id);
+    response.locals.actor = user;
     response.status(201).json({ user });
   });
 
-  router.post('/login', safeMutation, async (request, response) => {
+  router.post('/login', activityEvent('Sign in'), safeMutation, async (request, response) => {
     const attempt = checkAttempt(request, response);
     if (!attempt) return;
     const { username, password } = request.body ?? {};
@@ -292,17 +295,22 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     if (previous) db.prepare('DELETE FROM sessions WHERE digest = ?').run(previous);
     attempts.delete(attempt);
     issueSession(request, response, account.id);
-    response.json({ user: getActor(account.id) });
+    const user = getActor(account.id);
+    response.locals.actor = user;
+    response.json({ user });
   });
 
-  router.post('/logout', safeMutation, (request, response) => {
+  router.post('/logout', activityEvent('Sign out'), safeMutation, (request, response) => {
     const { cookieName, cookieOptions } = siteFor(request);
     const hash = sessionDigest(request);
-    if (hash) db.prepare('DELETE FROM sessions WHERE digest = ?').run(hash);
+    if (hash) {
+      response.locals.actor = getSession(request);
+      db.prepare('DELETE FROM sessions WHERE digest = ?').run(hash);
+    }
     response.clearCookie(cookieName, cookieOptions).status(204).end();
   });
 
-  router.post('/password', safeMutation, async (request, response) => {
+  router.post('/password', activityEvent('Change password'), safeMutation, async (request, response) => {
     const actor = requireActor(request, response);
     if (!actor) return;
     const attempt = checkAttempt(request, response);
@@ -339,7 +347,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     response.json({ users });
   });
 
-  router.post('/users', safeMutation, async (request, response) => {
+  router.post('/users', activityEvent('Add user'), safeMutation, async (request, response) => {
     if (!requireActor(request, response, true)) return;
     const { username, password } = request.body ?? {};
     if (!usernameValid(username)) {
@@ -357,7 +365,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     response.status(201).json({ user });
   });
 
-  router.delete('/users/:id', safeMutation, (request, response) => {
+  router.delete('/users/:id', activityEvent('Remove user'), safeMutation, (request, response) => {
     if (!requireActor(request, response, true)) return;
     const id = positiveId(request.params.id);
     const target = getActor(id);
@@ -384,7 +392,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     });
   });
 
-  router.post('/connections/tokens', safeMutation, (request, response) => {
+  router.post('/connections/tokens', activityEvent('Create connection token'), safeMutation, (request, response) => {
     const actor = requireActor(request, response);
     if (!actor) return;
     const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
@@ -398,7 +406,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     });
   });
 
-  router.delete('/connections/tokens/:id', safeMutation, (request, response) => {
+  router.delete('/connections/tokens/:id', activityEvent('Revoke connection token'), safeMutation, (request, response) => {
     const actor = requireActor(request, response);
     if (!actor) return;
     const result = db.prepare('DELETE FROM api_tokens WHERE id = ? AND user_id = ?')
@@ -407,7 +415,7 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     response.status(204).end();
   });
 
-  router.post('/connections/oauth-code', safeMutation, (request, response) => {
+  router.post('/connections/oauth-code', activityEvent('Create pairing code'), safeMutation, (request, response) => {
     const actor = requireActor(request, response);
     if (!actor) return;
     const code = `wcp_${randomBytes(32).toString('base64url')}`;

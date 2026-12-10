@@ -5,7 +5,10 @@ const navigation = [...document.querySelectorAll('[data-view]')];
 const filters = [...document.querySelectorAll('[data-filter]')];
 const inspectorLayout = window.matchMedia('(min-width: 1120px)');
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const activityTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const activityLevels = { info: 'Info', warning: 'Warning', error: 'Error' };
+const activitySources = { server: 'Server', dashboard: 'Dashboard', apps: 'Apps', mcp: 'MCP' };
 
 let user = null;
 let apps = [];
@@ -16,6 +19,8 @@ let gateStep = 'loading';
 let dialogTask;
 let dialogBusy = false;
 let toastTimer;
+let activityRequest;
+let activitySearchTimer;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -158,6 +163,8 @@ function showGate(setup, message = '', step = setup ? 'welcome' : 'signin') {
   byId('connection-content').hidden = true;
   byId('token-list').replaceChildren();
   byId('user-list').replaceChildren();
+  clearActivity();
+  byId('activity-filters').reset();
   byId('password-form').reset();
   byId('token-form').reset();
   byId('workspace').hidden = true;
@@ -213,6 +220,7 @@ function showWorkspace(actor) {
   byId('toast').hidden = true;
   byId('account-name').textContent = `${user.username} · ${user.role === 'owner' ? 'Owner' : 'Member'}`;
   byId('user-nav').hidden = user.role !== 'owner';
+  byId('activity-nav').hidden = user.role !== 'owner';
   byId('backup-nav').hidden = user.role !== 'owner';
   byId('password-form').reset();
   feedback(byId('password-status'));
@@ -233,9 +241,10 @@ async function loadSession() {
 }
 
 function navigate(target) {
-  if ((target === 'users' || target === 'backup') && user.role !== 'owner') return;
+  if (['users', 'activity', 'backup'].includes(target) && user?.role !== 'owner') return;
   if (target !== 'connections') clearSecrets();
   if (activeView === 'account' && target !== 'account') maskPasswordFields(byId('password-form'));
+  if (activeView === 'activity' && target !== 'activity') clearActivity();
   activeView = target;
   byId('app-tools').hidden = target !== 'apps';
   views.forEach((section) => { section.hidden = section.id !== `view-${target}`; });
@@ -246,6 +255,7 @@ function navigate(target) {
   if (target === 'apps') void loadApps();
   if (target === 'connections') void loadConnections();
   if (target === 'users') void loadUsers();
+  if (target === 'activity') void loadActivity();
 }
 
 function formatSize(bytes) {
@@ -597,6 +607,85 @@ async function loadUsers() {
   }
 }
 
+function clearActivity() {
+  clearTimeout(activitySearchTimer);
+  activityRequest?.abort();
+  activityRequest = undefined;
+  const list = byId('activity-list');
+  list.replaceChildren();
+  list.removeAttribute('aria-busy');
+  list.hidden = true;
+  feedback(byId('activity-status'));
+}
+
+function activityEntry(event) {
+  const row = element('li', undefined, 'activity-entry');
+  const heading = element('header', undefined, 'activity-entry-header');
+  const timestamp = new Date(event.timestamp ?? NaN);
+  if (Number.isFinite(timestamp.valueOf())) {
+    const time = element('time', activityTimeFormat.format(timestamp));
+    time.dateTime = timestamp.toISOString();
+    time.title = time.dateTime;
+    heading.append(time);
+  }
+  const level = Object.hasOwn(activityLevels, event.level) ? event.level : 'info';
+  const badge = element('span', activityLevels[level], 'activity-level');
+  badge.dataset.level = level;
+  const source = Object.hasOwn(activitySources, event.source) ? activitySources[event.source] : 'WebCat';
+  heading.append(badge, element('span', source, 'activity-source'));
+
+  const details = element('div', undefined, 'activity-details');
+  const facts = element('dl', undefined, 'activity-facts');
+  const actor = event.actor || (event.source === 'apps' ? 'Anonymous visitor' : event.source === 'server' ? 'System' : 'Anonymous request');
+  const duration = Number.isFinite(event.durationMs) ? `${numberFormat.format(event.durationMs)} ms` : undefined;
+  for (const [label, value] of [['App', event.app], ['Actor', actor], ['IP', event.ip], ['Status', event.status], ['Duration', duration]]) {
+    if (value == null || value === '') continue;
+    const item = element('div');
+    item.append(element('dt', label), element('dd', value));
+    facts.append(item);
+  }
+  details.append(element('strong', event.event, 'activity-event-name'), facts);
+  row.append(heading, details);
+  return row;
+}
+
+async function loadActivity() {
+  clearTimeout(activitySearchTimer);
+  if (user?.role !== 'owner' || activeView !== 'activity') return;
+  activityRequest?.abort();
+  const controller = new AbortController();
+  activityRequest = controller;
+  const filters = values(byId('activity-filters'));
+  const query = new URLSearchParams({ limit: filters.limit });
+  const filtered = ['level', 'source', 'search'].filter(name => filters[name].trim());
+  for (const name of filtered) query.set(name, filters[name].trim());
+
+  const status = byId('activity-status');
+  const list = byId('activity-list');
+  list.hidden = true;
+  list.replaceChildren();
+  list.setAttribute('aria-busy', 'true');
+  feedback(status, 'Loading activity…');
+  try {
+    const { events } = await request(`/activity?${query}`, 'GET', undefined, controller.signal);
+    if (activityRequest !== controller) return;
+    if (!events.length) {
+      feedback(status, filtered.length ? 'No events match these filters.' : 'No activity recorded yet.');
+      return;
+    }
+    list.replaceChildren(...events.map(activityEntry));
+    list.hidden = false;
+    feedback(status, `Showing ${events.length} ${events.length === 1 ? 'event' : 'events'}.`);
+  } catch (error) {
+    if (activityRequest === controller) displayError(status, error);
+  } finally {
+    if (activityRequest === controller) {
+      activityRequest = undefined;
+      list.removeAttribute('aria-busy');
+    }
+  }
+}
+
 function addUser() {
   const username = input('text', { required: true, autoComplete: 'off', minLength: 3, maxLength: 32, autoCapitalize: 'off', spellcheck: false });
   const password = input('password', { required: true, autocomplete: 'new-password', minLength: 12, maxLength: 128 });
@@ -774,6 +863,17 @@ inspectorLayout.addEventListener('change', syncAppSelection);
 byId('deploy').addEventListener('click', () => selectPackage());
 byId('empty-deploy').addEventListener('click', () => selectPackage());
 byId('add-user').addEventListener('click', addUser);
+byId('activity-filters').addEventListener('submit', (event) => {
+  event.preventDefault();
+  void loadActivity();
+});
+byId('activity-filters').addEventListener('change', (event) => {
+  if (event.target.matches('select')) void loadActivity();
+});
+byId('activity-filters').elements.search.addEventListener('input', () => {
+  clearTimeout(activitySearchTimer);
+  activitySearchTimer = setTimeout(loadActivity, 250);
+});
 byId('start-setup').addEventListener('click', () => showGateStep('setup'));
 byId('start-restore').addEventListener('click', () => showGateStep('restore'));
 byId('back-welcome').addEventListener('click', () => showGateStep('welcome'));

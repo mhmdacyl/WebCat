@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { z } from 'zod';
 import { createAccounts } from './accounts.js';
+import { activityEvent, activityLevels, activitySources, createActivity } from './activity.js';
 import { createBackups } from './backup.js';
 import { createDeployments } from './deployments.js';
 import { browserOnly, exactHost, handleError, httpError, noStore } from './http.js';
@@ -115,6 +116,8 @@ if (oauthSecret && (oauthSecret.length < 24 || new URL(oauthRedirect).protocol !
 
 const dashboardHtml = readFileSync(join(publicDir, 'index.html'), 'utf8').replaceAll('{{adminOrigin}}', adminUrl.origin);
 const storage = createStorage(dataRoot);
+const activity = createActivity(dataRoot, configuration.WEBCAT_TRUSTED_PROXY_IPS);
+process.on('uncaughtExceptionMonitor', () => { activity.record({ source: 'server', event: 'Unhandled process error', level: 'error' }); });
 const bind = configuration.WEBCAT_BIND_ADDRESS || '127.0.0.1';
 const setupDigest = createHash('sha256').update(setupKey).digest();
 const setupMatches = (value: string) => setupKey.length >= 24 && timingSafeEqual(setupDigest, createHash('sha256').update(value).digest());
@@ -154,10 +157,12 @@ function startWebcat(instance: string | null) {
   }
   admin.get('/healthz', (_req, res) => { res.type('text').send('ok'); });
   admin.use(exactHost(...adminOrigins.keys()));
+  admin.use(activity.requests('dashboard'));
   admin.use('/api', noStore, browserOnly(req => adminOrigins.get(req.get('Host')?.toLowerCase() ?? '')), express.json({ limit: '32kb' }));
-  admin.post('/api/backup/restore', async (req, res) => {
+  admin.post('/api/backup/restore', activityEvent('Restore backup'), async (req, res) => {
     const initial = !accounts.hasOwner();
     const actor = accounts.getSession(req);
+    res.locals.actor = actor;
     if (!initial && !actor) throw httpError(401, 'Sign in to WebCat first.');
     if (!initial && actor?.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can restore a backup.');
     if (restoring || stopping) throw httpError(409, 'WebCat is already preparing a restore.');
@@ -197,17 +202,29 @@ function startWebcat(instance: string | null) {
     const mcpUsesLan = connectionUrl === mcpLanUrl;
     res.json({ mcpUrl: connectionUrl.href, mcpUsesLan, oauthClientId, oauthConfigured: !mcpUsesLan && oauth.enabled });
   });
-  admin.get('/api/backup', async (_req, res) => {
+  admin.get('/api/activity', (req, res) => {
+    if (res.locals.actor.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can view activity.');
+    const filters = parsed(z.object({
+      limit: z.coerce.number().int().min(1).max(500).default(100),
+      level: z.enum(activityLevels).optional(),
+      source: z.enum(activitySources).optional(),
+      search: z.string().trim().max(120).optional(),
+    }), req.query);
+    res.json({ events: activity.list(filters) });
+  });
+  admin.get('/api/backup', activityEvent('Export backup'), async (_req, res) => {
     if (res.locals.actor.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can export a backup.');
     await backup.exportTo(res);
   });
   admin.get('/api/apps', (_req, res) => { res.json({ apps: deploy.list(res.locals.actor) }); });
-  admin.post('/api/apps/import', async (req, res) => {
+  admin.post('/api/apps/import', activityEvent('Import app files'), async (req, res) => {
     if (!req.is('multipart/form-data')) throw httpError(415, 'Choose an HTML file, ZIP, or ready-to-host folder.');
     res.status(201).json(await deploy.stage(req, res.locals.actor));
   });
-  admin.post('/api/apps', async (req, res) => {
-    res.status(201).json(await deploy.publish(res.locals.actor, parsed(createInput, req.body)));
+  admin.post('/api/apps', activityEvent('Publish app'), async (req, res) => {
+    const app = await deploy.publish(res.locals.actor, parsed(createInput, req.body));
+    res.locals.activity.app = app.slug;
+    res.status(201).json(app);
   });
   admin.get('/api/apps/:slug', (req, res) => { res.json(deploy.get(res.locals.actor, req.params.slug)); });
   admin.get('/api/apps/:slug/icon', async (req, res, next) => {
@@ -221,16 +238,25 @@ function startWebcat(instance: string | null) {
     });
     res.sendFile(icon.file, { cacheControl: false }, error => { if (error) next(error); });
   });
-  admin.post('/api/apps/:slug/update', async (req, res) => {
-    res.json(await deploy.publish(res.locals.actor, { ...parsed(updateInput, req.body), replaceSlug: req.params.slug }));
+  admin.post('/api/apps/:slug/update', activityEvent('Update app'), async (req, res) => {
+    const app = await deploy.publish(res.locals.actor, { ...parsed(updateInput, req.body), replaceSlug: req.params.slug });
+    res.locals.activity.app = app.slug;
+    res.json(app);
   });
-  admin.post('/api/apps/:slug/state', (req, res) => {
+  admin.post('/api/apps/:slug/state', activityEvent('Change app state'), (req, res) => {
     const { enabled } = parsed(z.object({ enabled: z.boolean() }), req.body);
-    res.json(deploy.setState(res.locals.actor, req.params.slug, enabled));
+    const app = deploy.setState(res.locals.actor, req.params.slug, enabled);
+    res.locals.activity = { event: enabled ? 'Enable app' : 'Disable app', app: app.slug };
+    res.json(app);
   });
-  admin.post('/api/apps/:slug/rollback', (req, res) => { res.json(deploy.rollback(res.locals.actor, req.params.slug)); });
-  admin.delete('/api/apps/:slug', (req, res) => {
+  admin.post('/api/apps/:slug/rollback', activityEvent('Roll back app'), (req, res) => {
+    const app = deploy.rollback(res.locals.actor, req.params.slug);
+    res.locals.activity.app = app.slug;
+    res.json(app);
+  });
+  admin.delete('/api/apps/:slug', activityEvent('Remove app'), (req, res) => {
     deploy.remove(res.locals.actor, req.params.slug);
+    res.locals.activity.app = req.params.slug;
     res.sendStatus(204);
   });
   admin.use('/api', (_req, res) => { res.status(404).json({ error: 'This WebCat operation was not found.' }); });
@@ -241,12 +267,14 @@ function startWebcat(instance: string | null) {
 
   const apps = express();
   apps.disable('x-powered-by');
+  apps.use(activity.requests('apps'));
   apps.use(deploy.apps);
   apps.use(handleError);
 
   const mcp = express();
   secureHeaders(mcp);
   mcp.use(exactHost(...(mcpLanUrl ? [mcpUrl.host, mcpLanUrl.host] : [mcpUrl.host])));
+  mcp.use(activity.requests('mcp'));
   mcp.use((req, res, next) => {
     if (req.headers.host?.toLowerCase() === mcpUrl.host) oauth.router(req, res, next);
     else next();
@@ -255,8 +283,12 @@ function startWebcat(instance: string | null) {
   mcp.use(handleError);
 
   const servers = [createServer({ requestTimeout: 60 * 60 * 1000 }, admin), createServer(apps), createServer(mcp)];
+  let listening = 0;
   for (const [index, listenPort] of [adminPort, appsPort, mcpPort].entries()) {
-    servers[index].listen(listenPort, bind, () => console.log(`WebCat listening on ${bind}:${listenPort}`));
+    servers[index].listen(listenPort, bind, () => {
+      console.log(`WebCat listening on ${bind}:${listenPort}`);
+      if (++listening === servers.length) activity.record({ source: 'server', event: 'WebCat started' });
+    });
   }
   let closed: Promise<void> | undefined;
   async function close() {
@@ -282,6 +314,7 @@ async function reloadInstance(previous: string | null, next: string) {
     if (!stopping) running = startWebcat(next);
   } catch (error) {
     console.error('WebCat could not start the restored instance.', error);
+    activity.record({ source: 'server', event: 'Restored instance failed to start', level: 'error' });
     storage.activate(previous);
     if (!stopping) running = startWebcat(previous);
   } finally {
@@ -292,9 +325,13 @@ async function reloadInstance(previous: string | null, next: string) {
 function shutdown() {
   if (stopping) return;
   stopping = true;
+  activity.record({ source: 'server', event: 'WebCat stopping' });
   const timer = setTimeout(() => process.exit(1), 10_000);
   timer.unref();
-  void running.close().finally(() => clearTimeout(timer));
+  void running.close().finally(() => {
+    activity.close();
+    clearTimeout(timer);
+  });
 }
 process.once('SIGINT', shutdown);
 process.once('SIGTERM', shutdown);

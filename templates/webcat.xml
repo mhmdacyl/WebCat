@@ -6,24 +6,22 @@
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <ExtraParams>--user=99:100 --init --security-opt=no-new-privileges:true --cap-drop=ALL</ExtraParams>
+  <ExtraParams>--user=99:100 --init --security-opt=no-new-privileges:true --cap-drop=ALL -p 127.0.0.1:8787:8787/tcp -p 127.0.0.1:8788:8788/tcp -p 127.0.0.1:8789:8789/tcp</ExtraParams>
   <Support>https://github.com/mhmdacyl/WebCat/issues</Support>
   <Project>https://github.com/mhmdacyl/WebCat</Project>
   <Overview>Deploy and manage static web apps through a browser dashboard or an MCP client.</Overview>
   <Category>Tools:Utilities</Category>
-  <WebUI>https://pwa.seal-net.com</WebUI>
+  <WebUI>http://[IP]:8787/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/mhmdacyl/WebCat/main/templates/webcat.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/mhmdacyl/WebCat/main/WebCat%20Globe%20Orbit%20Logo.png</Icon>
   <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/webcat" Mode="rw" Description="Persistent SQLite and app files. Create this directory with write access for UID 99 and GID 100." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/webcat</Config>
-  <Config Name="Dashboard port" Target="8787" Default="8787" Mode="tcp" Description="LAN or VPN dashboard upstream. Keep this port private." Type="Port" Display="always" Required="true" Mask="false">8787</Config>
-  <Config Name="Hosted apps port" Target="8788" Default="8788" Mode="tcp" Description="Reverse proxy upstream for the wildcard app hosts." Type="Port" Display="always" Required="true" Mask="false">8788</Config>
-  <Config Name="MCP port" Target="8789" Default="8789" Mode="tcp" Description="Reverse proxy upstream for MCP, OAuth, and staging uploads." Type="Port" Display="always" Required="true" Mask="false">8789</Config>
-  <Config Name="Dashboard URL" Target="WEBCAT_ADMIN_URL" Default="https://pwa.seal-net.com" Mode="" Description="Exact origin for the private dashboard." Type="Variable" Display="always" Required="true" Mask="false">https://pwa.seal-net.com</Config>
+  <Config Name="Dashboard URL" Target="WEBCAT_ADMIN_URL" Default="http://localhost:8787" Mode="" Description="Exact origin for the dashboard. Set your own HTTPS URL when using a reverse proxy." Type="Variable" Display="always" Required="true" Mask="false">http://localhost:8787</Config>
   <Config Name="LAN dashboard URL" Target="WEBCAT_ADMIN_LAN_URL" Default="" Mode="" Description="Optional HTTP dashboard URL using the server's private IPv4 address. Use only on a trusted LAN." Type="Variable" Display="always" Required="false" Mask="false"/>
   <Config Name="App share URL" Target="WEBCAT_SHARE_URL" Default="" Mode="" Description="Optional short links that stay visible while apps run on their own hostnames. Set to the exact HTTPS Dashboard URL." Type="Variable" Display="advanced" Required="false" Mask="false"/>
-  <Config Name="Hosted apps domain" Target="WEBCAT_APPS_DOMAIN" Default="pwa-apps.seal-net.com" Mode="" Description="Parent domain for each app hostname. Configure wildcard DNS and TLS on your proxy." Type="Variable" Display="always" Required="true" Mask="false">pwa-apps.seal-net.com</Config>
-  <Config Name="App hostname prefix" Target="WEBCAT_APP_HOST_PREFIX" Default="" Mode="" Description="Optional prefix for the app's hostname label. Use webcat- with Hosted apps domain seal-net.com for first-level hosts." Type="Variable" Display="advanced" Required="false" Mask="false"/>
-  <Config Name="MCP URL" Target="WEBCAT_MCP_URL" Default="https://pwa-mcp.seal-net.com/mcp" Mode="" Description="Public HTTPS endpoint for MCP clients." Type="Variable" Display="always" Required="true" Mask="false">https://pwa-mcp.seal-net.com/mcp</Config>
+  <Config Name="Hosted apps domain" Target="WEBCAT_APPS_DOMAIN" Default="apps.localhost" Mode="" Description="Parent domain for each app hostname. Set your own domain and configure wildcard DNS and TLS for remote access." Type="Variable" Display="always" Required="true" Mask="false">apps.localhost</Config>
+  <Config Name="App hostname prefix" Target="WEBCAT_APP_HOST_PREFIX" Default="" Mode="" Description="Optional prefix for the app's hostname label. Use webcat- with Hosted apps domain example.com for first-level hosts." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Trusted proxy IPs" Target="WEBCAT_TRUSTED_PROXY_IPS" Default="" Mode="" Description="Optional comma-separated IP addresses of direct Cloudflare Tunnel connectors for visitor IP logging." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="MCP URL" Target="WEBCAT_MCP_URL" Default="http://localhost:8789/mcp" Mode="" Description="MCP endpoint. Set your own HTTPS URL for remote clients." Type="Variable" Display="always" Required="true" Mask="false">http://localhost:8789/mcp</Config>
   <Config Name="LAN MCP URL" Target="WEBCAT_MCP_LAN_URL" Default="" Mode="" Description="Optional HTTP MCP URL with a private IPv4 address and /mcp path. Connection tokens travel without encryption, so use only on a trusted LAN." Type="Variable" Display="advanced" Required="false" Mask="false"/>
   <Config Name="First-run setup key" Target="WEBCAT_SETUP_KEY" Default="" Mode="" Description="Random secret used to create the first Owner. Use a different secret from the OAuth client secret." Type="Variable" Display="always" Required="false" Mask="true"/>
   <Config Name="ChatGPT OAuth client secret" Target="WEBCAT_OAUTH_CLIENT_SECRET" Default="" Mode="" Description="Random client secret to enter when connecting ChatGPT." Type="Variable" Display="always" Required="false" Mask="true"/>
