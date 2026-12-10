@@ -6,12 +6,15 @@ import type { DatabaseSync } from 'node:sqlite';
 import { Router, type Request, type Response } from 'express';
 import mime from 'mime-types';
 import type { Actor } from './accounts.js';
+import { entryUrl, safeRequestPath } from './deployment/asset-paths.js';
+import { findHostedIcon } from './deployment/icons.js';
 import { importPackage, indexNames, inspectInlineHtml, problem, type LaunchPage, type Package, type UploadKind } from './deployment/packages.js';
 
 const uploadLifetime = 30 * 60 * 1000;
 const retentionPeriod = 5 * 60 * 1000;
 const validSlug = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const validId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const iconCacheLimit = 256;
 const cleanName = (value: string) => value.normalize('NFC').replace(/[\u0000-\u001f\u007f]/gu, '').trim();
 
 type Settings = {
@@ -70,22 +73,6 @@ type Staged = {
   receipt: string | null;
 };
 
-function safeRequestPath(path: string): string | undefined {
-  try {
-    const segments = path.slice(1).split('/').map(segment => decodeURIComponent(segment).normalize('NFC'));
-    if (segments.at(-1) === '') segments.pop();
-    if (segments.some(segment => !segment || /[\\/:\u0000-\u001f\u007f]/u.test(segment)
-      || /[. ]$/.test(segment) || segment.startsWith('.') && segment !== '.well-known')) return;
-    return segments.join('/');
-  } catch {
-    return undefined;
-  }
-}
-
-function entryUrl(entry: string): string {
-  return `/${entry.split('/').map(encodeURIComponent).join('/')}`;
-}
-
 function statOrMissing(path: string) {
   try {
     return statSync(path);
@@ -130,6 +117,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
   const all = db.prepare('SELECT a.*, r.number, r.root, r.entry, r.size, r.spa FROM webcat_apps a JOIN webcat_revisions r ON a.active = r.id ORDER BY a.updated_at DESC, a.slug');
   const upload = db.prepare('SELECT * FROM webcat_uploads WHERE id = ?');
   const appOrigin = (slug: string) => `${settings.appScheme}://${slug}.${appDomain}${settings.appPort ? `:${settings.appPort}` : ''}`;
+  const iconCache = new Map<string, ReturnType<typeof findHostedIcon>>();
 
   function app(slug: string): Row {
     const row = bySlug.get(slug) as Row | undefined;
@@ -141,6 +129,16 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     const row = app(slug);
     if (row.owner_id !== actor.id) throw problem(403, 'Only this app’s owner can manage it.');
     return row;
+  }
+
+  async function icon(slug: string) {
+    const row = app(slug);
+    const cached = iconCache.get(row.active);
+    if (cached) return cached;
+    const found = findHostedIcon(join(revisions, row.active, row.root), row.entry);
+    if (iconCache.size >= iconCacheLimit) iconCache.delete(iconCache.keys().next().value!);
+    iconCache.set(row.active, found);
+    return found;
   }
 
   function present(actor: Actor, row: Row): App {
@@ -398,6 +396,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
   return {
     list: (actor: Actor) => (all.all() as Row[]).map(row => present(actor, row)),
     get: (actor: Actor, slug: string) => present(actor, app(slug)),
+    icon,
     stage,
     stageHtml,
     publish,

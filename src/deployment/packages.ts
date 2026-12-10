@@ -6,13 +6,12 @@ import { pipeline } from 'node:stream/promises';
 import { crc32 } from 'node:zlib';
 import type { Request } from 'express';
 import busboy from 'busboy';
-import { parse, type DefaultTreeAdapterMap } from 'parse5';
 import yauzl, { type Entry, type ZipFile } from 'yauzl';
+import { metadataLimit, readHtmlMetadata } from './html-metadata.js';
 
 export const uploadLimit = 100 * 1024 * 1024;
 const expandedLimit = 500 * 1024 * 1024;
 const fileLimit = 10_000;
-const inspectLimit = 1024 * 1024;
 const ignoredFiles = new Set(['.ds_store', 'thumbs.db', 'desktop.ini', '__macosx']);
 export const indexNames = ['index.html', 'index.htm'];
 const buildDirectories = new Set(['dist', 'build', 'out', 'www']);
@@ -278,7 +277,7 @@ function knownBuildRoot(path: string): boolean {
     || name === 'browser' && segments.length <= 5 && segments.includes('dist');
 }
 
-async function textIfSmall(path: string, limit = inspectLimit): Promise<string | undefined> {
+async function textIfSmall(path: string, limit = metadataLimit): Promise<string | undefined> {
   if ((await stat(path)).size > limit) return;
   return readFile(path, 'utf8');
 }
@@ -290,27 +289,8 @@ function stringField(value: unknown): string | undefined {
 async function inspectPage(root: string, page: LaunchPage, files: ReadonlySet<string>): Promise<LaunchPage> {
   const html = await textIfSmall(join(root, page.path));
   if (!html) return page;
-  const parsed = parse(html);
-  let htmlTitle: string | undefined;
-  let manifestHref: string | undefined;
-  const nodes: DefaultTreeAdapterMap['node'][] = [parsed];
-  while (nodes.length && (!htmlTitle || !manifestHref)) {
-    const node = nodes.pop()!;
-    if ('tagName' in node) {
-      if (!htmlTitle && node.tagName === 'title') {
-        htmlTitle = stringField(node.childNodes.map(child => 'value' in child ? child.value : '').join(''));
-      }
-      const attr = (key: string) => node.attrs.find(field => field.name === key)?.value;
-      if (!manifestHref && node.tagName === 'link' && attr('rel')?.toLowerCase().split(/\s+/).includes('manifest')) {
-        manifestHref = attr('href');
-      }
-    }
-    if ('childNodes' in node) {
-      for (let index = node.childNodes.length - 1; index >= 0; index--) nodes.push(node.childNodes[index]!);
-    }
-  }
-
-  let name = htmlTitle;
+  const { title, manifestHref } = readHtmlMetadata(html);
+  let name = stringField(title);
   if (manifestHref) {
     try {
       const origin = 'https://webcat.invalid';

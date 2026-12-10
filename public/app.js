@@ -3,6 +3,7 @@ const dialog = byId('dialog');
 const views = [...document.querySelectorAll('.view')];
 const navigation = [...document.querySelectorAll('[data-view]')];
 const filters = [...document.querySelectorAll('[data-filter]')];
+const inspectorLayout = window.matchMedia('(min-width: 1120px)');
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
@@ -10,6 +11,7 @@ let user = null;
 let apps = [];
 let filter = 'all';
 let activeView = 'apps';
+let selectedAppSlug = null;
 let gateStep = 'loading';
 let dialogTask;
 let dialogBusy = false;
@@ -100,6 +102,7 @@ function showGate(setup, message = '', step = setup ? 'welcome' : 'signin') {
   dialogTask = undefined;
   byId('dialog-fields').replaceChildren();
   byId('app-list').replaceChildren();
+  renderAppInspector(null);
   byId('app-catalog').hidden = true;
   byId('app-toolbar').hidden = true;
   byId('app-empty').hidden = true;
@@ -154,14 +157,12 @@ function showWorkspace(actor) {
   user = actor;
   apps = [];
   filter = 'all';
+  selectedAppSlug = null;
   byId('app-search').value = '';
   byId('gate').hidden = true;
   byId('workspace').hidden = false;
   byId('toast').hidden = true;
-  byId('identity-name').textContent = user.username;
-  byId('avatar').textContent = initials(user.username);
-  byId('identity-role').textContent = user.role === 'owner' ? 'Owner' : 'Member';
-  byId('account-name').textContent = user.username;
+  byId('account-name').textContent = `${user.username} · ${user.role === 'owner' ? 'Owner' : 'Member'}`;
   byId('user-nav').hidden = user.role !== 'owner';
   byId('backup-nav').hidden = user.role !== 'owner';
   byId('password-form').reset();
@@ -186,6 +187,7 @@ function navigate(target) {
   if ((target === 'users' || target === 'backup') && user.role !== 'owner') return;
   if (target !== 'connections') clearSecrets();
   activeView = target;
+  byId('app-tools').hidden = target !== 'apps';
   views.forEach((section) => { section.hidden = section.id !== `view-${target}`; });
   navigation.forEach((button) => {
     if (button.dataset.view === target) button.setAttribute('aria-current', 'page');
@@ -217,50 +219,134 @@ function publicUrl(value) {
   }
 }
 
-function appRow(app) {
-  const row = element('li', undefined, 'app-row');
-  const identity = element('div', undefined, 'app-identity');
-  const symbol = element('span', initials(app.name), 'app-symbol');
+function appSymbol(app) {
+  const symbol = element('span', undefined, 'app-symbol');
   symbol.setAttribute('aria-hidden', 'true');
   symbol.dataset.color = (app.slug.codePointAt(0) || 0) % 5;
-  const name = element('div');
-  name.append(element('h2', app.name), element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner'));
-  identity.append(symbol, name);
+  const fallback = element('span', initials(app.name));
+  const image = element('img', undefined, 'app-icon-image');
+  image.alt = '';
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  image.addEventListener('load', () => {
+    symbol.classList.add('has-icon');
+    fallback.hidden = true;
+  }, { once: true });
+  image.addEventListener('error', () => image.remove(), { once: true });
+  image.src = `/api/apps/${encodeURIComponent(app.slug)}/icon?revision=${encodeURIComponent(app.revision)}`;
+  symbol.append(fallback, image);
+  return symbol;
+}
 
-  const status = element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
-  const meta = element('div', undefined, 'app-info');
-  const updated = calendarDate(app.updatedAt);
-  if (updated) {
-    const updatedAt = element('time', updated, 'app-updated');
-    updatedAt.dateTime = app.updatedAt;
-    meta.append(updatedAt);
-  }
-  const details = [`Revision ${app.revision}`, formatSize(app.size)].filter(Boolean);
-  meta.append(element('span', details.join(' · '), 'app-revision'));
-  row.append(identity, status, meta);
+function appStatus(app) {
+  return element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
+}
 
+function openAppLink(app) {
   const url = app.enabled ? publicUrl(app.url) : null;
-  if (app.owned || url || app.canRemove) {
-    const controls = element('div', undefined, 'app-actions');
-    if (url) {
-      const open = element('a', 'Open app', 'button launch-app');
-      Object.assign(open, { href: url, rel: 'noopener noreferrer', target: '_blank' });
-      open.setAttribute('aria-label', `Open ${app.name} in a new tab`);
-      controls.append(open);
-    }
-    if (app.owned) {
-      const update = action('Update', () => selectPackage(app));
-      update.setAttribute('aria-label', `Update ${app.name}`);
-      const manage = action('Manage', () => manageApp(app));
-      manage.setAttribute('aria-label', `Manage ${app.name}`);
-      controls.append(update, manage);
-    } else if (app.canRemove) {
-      const remove = action('Remove app', () => removeApp(app), 'danger');
-      remove.setAttribute('aria-label', `Remove ${app.name}`);
-      controls.append(remove);
-    }
-    row.append(controls);
+  if (!url) return null;
+  const link = element('a', 'Open', 'button launch-app');
+  Object.assign(link, { href: url, rel: 'noopener noreferrer', target: '_blank' });
+  link.setAttribute('aria-label', `Open ${app.name} in a new tab`);
+  return link;
+}
+
+function appAction(verb, app, callback, className) {
+  const button = action(verb, () => callback(app), className);
+  button.setAttribute('aria-label', `${verb} ${app.name}`);
+  return button;
+}
+
+function appDetails(app, includeOpen = false) {
+  const facts = element('dl', undefined, 'app-facts');
+  const updated = calendarDate(app.updatedAt);
+  const fields = [
+    ['Status', appStatus(app)],
+    ['Revision', element('span', String(app.revision))],
+    ['Owner', element('span', app.owned ? 'You' : app.owner)],
+  ];
+  if (updated) {
+    const date = element('time', updated);
+    date.dateTime = app.updatedAt;
+    fields.push(['Updated', date]);
   }
+  const size = formatSize(app.size);
+  if (size) fields.push(['Size', element('span', size)]);
+  for (const [label, value] of fields) {
+    const fact = element('div');
+    const definition = element('dd');
+    definition.append(value);
+    fact.append(element('dt', label), definition);
+    facts.append(fact);
+  }
+
+  const controls = element('div', undefined, 'inspector-actions');
+  const open = includeOpen ? openAppLink(app) : null;
+  if (open) controls.append(open);
+  if (app.owned) {
+    controls.append(appAction('Update', app, selectPackage), appAction('Manage', app, manageApp));
+  } else if (app.canRemove) {
+    controls.append(appAction('Remove', app, removeApp, 'danger'));
+  }
+  return controls.childElementCount ? [facts, controls] : [facts];
+}
+
+function syncAppSelection() {
+  for (const row of byId('app-list').children) {
+    const selected = row.dataset.slug === selectedAppSlug;
+    row.dataset.selected = String(selected);
+    const button = row.querySelector('.app-select');
+    if (inspectorLayout.matches) {
+      button.setAttribute('aria-pressed', String(selected));
+      button.setAttribute('aria-controls', 'app-inspector');
+      button.removeAttribute('aria-haspopup');
+    } else {
+      button.removeAttribute('aria-pressed');
+      button.removeAttribute('aria-controls');
+      button.setAttribute('aria-haspopup', 'dialog');
+    }
+  }
+}
+
+function renderAppInspector(app) {
+  selectedAppSlug = app?.slug ?? null;
+  syncAppSelection();
+  const inspector = byId('app-inspector');
+  inspector.hidden = !app;
+  if (!app) {
+    inspector.replaceChildren();
+    return;
+  }
+  const heading = element('header', undefined, 'inspector-heading');
+  heading.append(appSymbol(app), element('h2', app.name));
+  inspector.replaceChildren(heading, ...appDetails(app));
+}
+
+function selectApp(app) {
+  renderAppInspector(app);
+  if (!inspectorLayout.matches) openDialog(app.name, appDetails(app, true));
+}
+
+function appRow(app) {
+  const row = element('li', undefined, 'app-row');
+  row.dataset.slug = app.slug;
+  const identity = element('div', undefined, 'app-identity');
+  const title = element('h2');
+  title.append(action(app.name, () => selectApp(app), 'app-select'));
+  const name = element('div', undefined, 'app-name');
+  name.append(title, element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner'));
+  identity.append(appSymbol(app), name);
+  const controls = element('div', undefined, 'app-actions');
+  const open = openAppLink(app);
+  if (open) controls.append(open);
+  else if (app.owned) controls.append(appAction('Manage', app, manageApp));
+  else if (app.canRemove) controls.append(appAction('Remove', app, removeApp, 'danger'));
+  const revision = element('span', undefined, 'app-revision');
+  revision.append(element('span', 'Revision ', 'sr-only'), String(app.revision));
+  row.append(identity, appStatus(app), revision, controls);
+  row.addEventListener('click', (event) => {
+    if (!event.target.closest('a, button')) selectApp(app);
+  });
   return row;
 }
 
@@ -271,6 +357,7 @@ function renderApps() {
   byId('app-toolbar').hidden = apps.length === 0;
   filters.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.filter === filter)));
   byId('app-list').replaceChildren(...visible.map(appRow));
+  renderAppInspector(visible.find((app) => app.slug === selectedAppSlug) ?? visible[0]);
   byId('app-catalog').hidden = visible.length === 0;
   byId('app-empty').hidden = visible.length > 0;
   byId('empty-deploy').hidden = Boolean(query);
@@ -595,6 +682,7 @@ filters.forEach((button) => button.addEventListener('click', () => {
   renderApps();
 }));
 byId('app-search').addEventListener('input', renderApps);
+inspectorLayout.addEventListener('change', syncAppSelection);
 byId('deploy').addEventListener('click', () => selectPackage());
 byId('empty-deploy').addEventListener('click', () => selectPackage());
 byId('add-user').addEventListener('click', addUser);

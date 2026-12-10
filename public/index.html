@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f6f5ee">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0e0f12">
   <meta name="referrer" content="no-referrer">
   <title>WebCat</title>
   <link rel="icon" href="/logo.png" type="image/png">
@@ -14,7 +14,12 @@
 </head>
 <body>
   <main id="gate" class="gate">
-    <div class="gate-brand"><div class="gate-emblem"><img src="/logo.png" alt="WebCat"></div></div>
+    <div class="gate-brand">
+      <div class="gate-emblem">
+        <span class="webcat-emblem" aria-hidden="true"><img src="/logo.png" alt=""></span>
+        <span>WebCat</span>
+      </div>
+    </div>
     <section class="gate-content" aria-labelledby="gate-title">
       <div class="gate-inner">
         <h1 id="gate-title" tabindex="-1">Connecting to WebCat</h1>
@@ -58,21 +63,24 @@
     <a href="#content" class="skip-link">Skip to content</a>
     <header class="masthead">
       <div class="masthead-inner">
-        <div class="brand"><span class="brand-mark"><img src="/logo.png" alt=""></span><span>Web<span class="brand-color">Cat</span></span></div>
-        <nav class="navigation" aria-label="Main navigation">
-          <button type="button" data-view="apps" aria-current="page">Apps</button>
-          <button type="button" data-view="connections">Connections</button>
-          <button type="button" data-view="users" id="user-nav" hidden>Users</button>
-          <button type="button" data-view="backup" id="backup-nav" hidden>Backup</button>
-          <button type="button" data-view="account">Account</button>
-        </nav>
-        <div class="identity">
-          <span class="avatar" id="avatar" aria-hidden="true"></span>
-          <div><strong id="identity-name"></strong><small id="identity-role"></small></div>
-          <button id="sign-out" type="button" class="sign-out">Sign out</button>
+        <div class="brand"><span class="webcat-emblem brand-mark"><img src="/logo.png" alt=""></span><span>WebCat</span></div>
+        <div class="masthead-tools" id="app-tools">
+          <h1 class="mobile-app-title">Applications</h1>
+          <label class="search"><span class="sr-only">Search applications</span><input type="search" id="app-search" placeholder="Search apps" autocomplete="off"></label>
+          <button id="deploy" class="button primary" type="button">Deploy app</button>
         </div>
       </div>
     </header>
+
+    <aside class="sidebar">
+      <nav class="navigation" aria-label="Main navigation">
+        <button type="button" data-view="apps" aria-current="page"><span class="nav-icon nav-icon-apps" aria-hidden="true"></span><span>Apps</span></button>
+        <button type="button" data-view="connections"><span class="nav-icon nav-icon-connections" aria-hidden="true"></span><span>Connections</span></button>
+        <button type="button" data-view="users" id="user-nav" hidden><span class="nav-icon nav-icon-users" aria-hidden="true"></span><span>Users</span></button>
+        <button type="button" data-view="backup" id="backup-nav" hidden><span class="nav-icon nav-icon-backup" aria-hidden="true"></span><span>Backup</span></button>
+        <button type="button" data-view="account"><span class="nav-icon nav-icon-account" aria-hidden="true"></span><span>Account</span></button>
+      </nav>
+    </aside>
 
     <main class="content" id="content" tabindex="-1">
       <div class="toast" id="toast" role="status" hidden></div>
@@ -80,21 +88,22 @@
       <section id="view-apps" class="view" aria-labelledby="apps-title">
         <header class="section-header catalog-title">
           <h1 id="apps-title">Applications</h1>
-          <button id="deploy" class="button primary" type="button"><span aria-hidden="true">+</span> Deploy app</button>
         </header>
         <div class="toolbar" id="app-toolbar" hidden>
           <div class="filters" aria-label="Filter applications">
             <button type="button" data-filter="all" aria-pressed="true">All apps</button>
             <button type="button" data-filter="mine" aria-pressed="false">My apps</button>
           </div>
-          <label class="search"><span class="sr-only">Search applications</span><input type="search" id="app-search" placeholder="Search applications" autocomplete="off"></label>
         </div>
         <p id="app-status" class="feedback" role="status"></p>
-        <div id="app-catalog" class="app-catalog" hidden>
-          <div class="catalog-head" aria-hidden="true">
-            <span>Application</span><span>Status</span><span>Updated</span><span>Actions</span>
+        <div class="app-layout">
+          <div id="app-catalog" class="app-catalog" hidden>
+            <div class="catalog-head" aria-hidden="true">
+              <span>Application</span><span>Status</span><span>Revision</span><span>Actions</span>
+            </div>
+            <ul id="app-list" class="app-list" role="list" aria-label="Deployed applications"></ul>
           </div>
-          <ul id="app-list" class="app-list" role="list" aria-label="Deployed applications"></ul>
+          <aside id="app-inspector" class="app-inspector" aria-label="Selected application details" hidden></aside>
         </div>
         <div class="empty" id="app-empty" hidden>
           <div class="empty-art" aria-hidden="true"><span class="empty-window"></span></div>
@@ -161,7 +170,7 @@
       </section>
 
       <section id="view-account" class="view" aria-labelledby="account-title" hidden>
-        <header class="section-header"><div><h1 id="account-title">Account</h1><p id="account-name" class="muted"></p></div></header>
+        <header class="section-header"><div><h1 id="account-title">Account</h1><p id="account-name" class="muted"></p></div><button id="sign-out" type="button" class="button">Sign out</button></header>
         <section class="panel account-panel" aria-labelledby="password-title">
           <h2 id="password-title">Change password</h2>
           <form id="password-form">
