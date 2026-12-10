@@ -87,17 +87,21 @@ The dashboard uses each app's bundled manifest icon or favicon in its original c
 
 ## Connect Codex, Claude, or ChatGPT
 
-Use `<REMOTE_MCP_ADDRESS>`. All connections inherit the permissions of the WebCat account that created them.
+Use `<REMOTE_MCP_ADDRESS>` for your HTTPS deployment. Codex running on your computer can also use [direct LAN MCP access](#direct-mcp-access-on-a-trusted-lan). All connections inherit the permissions of the WebCat account that created them.
 
-**Codex** — In WebCat **Connections**, create a token. Save it as the `WEBCAT_MCP_TOKEN` environment variable in the shell or desktop session that starts Codex. Add the server to your Codex MCP config.
+**Codex**
 
-```toml
-[mcp_servers.webcat]
-url = "<REMOTE_MCP_ADDRESS>"
-bearer_token_env_var = "WEBCAT_MCP_TOKEN"
-```
+1. Sign in to WebCat and open **Connections**. Create and copy a connection token. WebCat displays it once. The first-run setup key is used only to create or restore an instance.
+2. Set `WEBCAT_MCP_TOKEN` to the connection token in the shell or desktop session that starts Codex. Keep the token private.
+3. Add the server with the address for your installation. For direct LAN access, substitute your configured LAN MCP URL.
 
-Ask Codex to deploy your built folder. It can package the folder as a ZIP, call `prepare_upload`, POST the file, and call `deploy_app` with the upload ID. The tool returns the live URL. `update_app` replaces files for an app you own. Codex MCP configuration
+   ```sh
+   codex mcp add webcat --url <REMOTE_MCP_ADDRESS> --bearer-token-env-var WEBCAT_MCP_TOKEN
+   ```
+
+4. Start a new Codex session and ask it to list your WebCat apps. Codex MCP configuration
+
+To deploy a built folder, Codex can package the folder as a ZIP, call `prepare_upload`, POST the file, and call `deploy_app` with the upload ID. The tool returns the live URL. `update_app` replaces files for an app you own.
 
 ```sh
 curl --fail-with-body -F 'file=@webcat-build.zip' "$WEBCAT_UPLOAD_URL"
@@ -108,6 +112,13 @@ curl --fail-with-body -F 'file=@webcat-build.zip' "$WEBCAT_UPLOAD_URL"
 **ChatGPT** — Add a custom MCP server using the MCP URL and OAuth. Use `webcat-chatgpt` as the client ID unless you configured another ID. Enter the client secret from your WebCat configuration. If ChatGPT displays a different redirect URI, copy it exactly into `WEBCAT_OAUTH_REDIRECT_URI` and restart WebCat. When the OAuth page asks for a pairing code, generate a one-time code in WebCat **Connections** and enter it. Your ChatGPT workspace must allow custom MCP servers and write tools. ChatGPT custom MCP
 
 Both Claude and ChatGPT can publish small HTML documents inline. For a ZIP, open the temporary upload page from `prepare_upload`, send the bundle, then ask the client to publish it. All published bundles use the same validation and ownership checks as the dashboard.
+
+### Direct MCP access on a trusted LAN
+
+Local Codex can reach WebCat over the LAN when both devices are on the same trusted network. Set `WEBCAT_MCP_LAN_URL` to the Docker host's private IPv4 address with the `/mcp` path, for example `<LAN_MCP_ADDRESS>`. WebCat uses this address for temporary upload links when Codex connects to it. HTTP carries the connection token and upload links without encryption. Keep this port private and use your HTTPS endpoint for remote clients and OAuth.
+
+- **Docker Compose** — Set `WEBCAT_MCP_LAN_URL=<LAN_MCP_ADDRESS>` and `WEBCAT_MCP_PUBLISH_ADDRESS=<SERVER_LAN_IP>` in `.env`. Then run `docker compose up -d`. If you also run a local HTTPS proxy, configure its MCP upstream to use the address you bind here.
+- **Unraid** — Edit the WebCat container and switch to **Advanced View**. Set **LAN MCP URL**. On a container created from an older template, add the variable `WEBCAT_MCP_LAN_URL` manually. Add `-p <SERVER_LAN_IP>:8789:8789/tcp` to **Extra Parameters**. Replace any MCP port mapping that publishes port `8789` on every interface. Keep the loopback binding if a local proxy uses it. Select **Apply**.
 
 ## Develop and update
 
