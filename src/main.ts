@@ -86,6 +86,8 @@ const mcpUrl = endpoint(configuration.WEBCAT_MCP_URL || `http://localhost:${mcpP
 const mcpLanUrl = lanEndpoint(configuration.WEBCAT_MCP_LAN_URL, '/mcp', 'WEBCAT_MCP_LAN_URL');
 if (mcpLanUrl?.host === mcpUrl.host) throw new Error('Use distinct hostnames or ports for the two WebCat MCP URLs.');
 const appsDomain = (configuration.WEBCAT_APPS_DOMAIN || 'apps.localhost').toLowerCase();
+const appHostPrefix = configuration.WEBCAT_APP_HOST_PREFIX || '';
+const shareUrl = configuration.WEBCAT_SHARE_URL ? endpoint(configuration.WEBCAT_SHARE_URL, '/', 'WEBCAT_SHARE_URL') : undefined;
 const localApps = appsDomain.endsWith('.localhost');
 const oauthRedirect = configuration.WEBCAT_OAUTH_REDIRECT_URI || 'https://chatgpt.com/connector_platform_oauth_redirect';
 const oauthSecret = secret('WEBCAT_OAUTH_CLIENT_SECRET');
@@ -96,7 +98,13 @@ const dataRoot = resolve(configuration.WEBCAT_DATA_DIR || 'data');
 if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/.test(appsDomain)) {
   throw new Error('Set WEBCAT_APPS_DOMAIN to an app domain without a leading wildcard.');
 }
-if ([adminUrl.hostname, mcpUrl.hostname].some(host => host === appsDomain || host.endsWith(`.${appsDomain}`))) {
+if (appHostPrefix && !/^[a-z0-9][a-z0-9-]{0,28}-$/.test(appHostPrefix)) {
+  throw new Error('Set WEBCAT_APP_HOST_PREFIX to a lowercase hostname prefix ending in a hyphen, up to 30 characters.');
+}
+if (shareUrl && (shareUrl.origin !== adminUrl.origin || shareUrl.protocol !== 'https:')) {
+  throw new Error('Set WEBCAT_SHARE_URL to the canonical HTTPS dashboard origin.');
+}
+if ([adminUrl.hostname, mcpUrl.hostname].some(host => host === appsDomain || (host.endsWith(`.${appsDomain}`) && host.startsWith(appHostPrefix)))) {
   throw new Error('Use separate hostnames for app hosting and the WebCat dashboard and MCP service.');
 }
 if (new Set([adminPort, appsPort, mcpPort]).size !== 3) throw new Error('WebCat listeners each need a distinct port.');
@@ -120,7 +128,7 @@ function startWebcat(instance: string | null) {
   });
   if (!accounts.hasOwner() && setupKey.length < 24) throw new Error('Set a WEBCAT_SETUP_KEY of at least 24 characters for first-Owner setup.');
   const deploy = createDeployments(db, {
-    dataDir, appsDomain, appScheme: localApps ? 'http' : 'https', appPort: localApps ? appsPort : undefined,
+    dataDir, appsDomain, appHostPrefix, shareUrl, appScheme: localApps ? 'http' : 'https', appPort: localApps ? appsPort : undefined,
     isActiveUser: id => Boolean(accounts.getActor(id)),
   });
   const oauth = createOAuth(db, accounts, mcpUrl, { clientId: oauthClientId, clientSecret: oauthSecret, redirectUri: oauthRedirect });
@@ -128,6 +136,14 @@ function startWebcat(instance: string | null) {
 
   const admin = express();
   secureHeaders(admin);
+  if (shareUrl) {
+    admin.get('/:slug', (req, res, next) => {
+      if (req.headers.host?.toLowerCase() !== shareUrl.host) return next();
+      const appUrl = deploy.publicAppUrl(req.params.slug);
+      if (!appUrl) return next();
+      res.set('Cache-Control', 'no-store').redirect(302, appUrl);
+    });
+  }
   admin.get('/healthz', (_req, res) => { res.type('text').send('ok'); });
   admin.use(exactHost(...adminOrigins.keys()));
   admin.use('/api', noStore, browserOnly(req => adminOrigins.get(req.get('Host')?.toLowerCase() ?? '')), express.json({ limit: '32kb' }));
