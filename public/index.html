@@ -3,17 +3,36 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#072245">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0e0f12">
   <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="WebCat">
   <title>WebCat</title>
-  <link rel="icon" href="/logo.png" type="image/png">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="WebCat">
+  <meta property="og:description" content="Publish and manage your web apps with WebCat.">
+  <meta property="og:url" content="{{adminOrigin}}/">
+  <meta property="og:image" content="{{adminOrigin}}/webcat-icon-512.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Gold WebCat cat and globe logo on black">
+  <link rel="manifest" href="/webcat.webmanifest">
+  <link rel="apple-touch-icon" href="/webcat-icon-180.png" sizes="180x180">
+  <link rel="icon" href="/webcat-icon-192.png" type="image/png" sizes="192x192">
   <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/workspace.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <main id="gate" class="gate">
-    <div class="gate-brand"><div class="gate-emblem"><img src="/logo.png" alt="WebCat"></div></div>
+    <div class="gate-brand">
+      <div class="gate-emblem">
+        <span class="webcat-emblem" aria-hidden="true"><img src="/logo.png" alt=""></span>
+        <span>WebCat</span>
+      </div>
+    </div>
     <section class="gate-content" aria-labelledby="gate-title">
       <div class="gate-inner">
         <h1 id="gate-title" tabindex="-1">Connecting to WebCat</h1>
@@ -48,50 +67,65 @@
         <p id="gate-status" class="feedback" role="status"></p>
         <button id="back-welcome" class="button" type="button" hidden>Back to welcome</button>
         <button id="retry-session" class="button" type="button" hidden>Try again</button>
+        <p class="gate-help"><a href="https://github.com/mhmdacyl/WebCat#first-time-setup" target="_blank" rel="noopener noreferrer">Read the setup guide <span aria-hidden="true">↗</span></a></p>
       </div>
     </section>
   </main>
 
   <div class="workspace" id="workspace" hidden>
     <a href="#content" class="skip-link">Skip to content</a>
-    <aside class="sidebar">
-      <div class="brand"><span class="brand-mark"><img src="/logo.png" alt=""></span><span>Web<span class="brand-color">Cat</span></span></div>
-      <nav class="navigation" aria-label="Main navigation">
-        <button type="button" data-view="apps" aria-current="page"><span class="nav-icon icon-apps" aria-hidden="true"></span>Apps</button>
-        <button type="button" data-view="connections"><span class="nav-icon icon-links" aria-hidden="true"></span>Connections</button>
-        <button type="button" data-view="users" id="user-nav" hidden><span class="nav-icon icon-users" aria-hidden="true"></span>Users</button>
-        <button type="button" data-view="backup" id="backup-nav" hidden><span class="nav-icon icon-backup" aria-hidden="true"></span>Backup</button>
-        <button type="button" data-view="account"><span class="nav-icon icon-account" aria-hidden="true"></span>Account</button>
-      </nav>
-      <div class="identity">
-        <span class="avatar" id="avatar" aria-hidden="true"></span>
-        <div><strong id="identity-name"></strong><small id="identity-role"></small></div>
-        <button id="sign-out" type="button" class="sign-out">Sign out</button>
+    <header class="masthead">
+      <div class="masthead-inner">
+        <div class="brand"><span class="webcat-emblem brand-mark"><img src="/logo.png" alt=""></span><span>WebCat</span></div>
+        <div class="masthead-tools" id="app-tools">
+          <h1 class="mobile-app-title">Applications</h1>
+          <label class="search"><span class="sr-only">Search applications</span><input type="search" id="app-search" placeholder="Search apps" autocomplete="off"></label>
+          <button id="deploy" class="button primary" type="button">Deploy app</button>
+        </div>
       </div>
+    </header>
+
+    <aside class="sidebar">
+      <nav class="navigation" aria-label="Main navigation">
+        <button type="button" data-view="apps" aria-current="page"><span class="nav-icon nav-icon-apps" aria-hidden="true"></span><span>Apps</span></button>
+        <button type="button" data-view="connections"><span class="nav-icon nav-icon-connections" aria-hidden="true"></span><span>Connections</span></button>
+        <button type="button" data-view="users" id="user-nav" hidden><span class="nav-icon nav-icon-users" aria-hidden="true"></span><span>Users</span></button>
+        <button type="button" data-view="activity" id="activity-nav" hidden><span class="nav-icon nav-icon-activity" aria-hidden="true"></span><span>Activity</span></button>
+        <button type="button" data-view="backup" id="backup-nav" hidden><span class="nav-icon nav-icon-backup" aria-hidden="true"></span><span>Backup</span></button>
+        <button type="button" data-view="account"><span class="nav-icon nav-icon-account" aria-hidden="true"></span><span>Account</span></button>
+      </nav>
     </aside>
 
     <main class="content" id="content" tabindex="-1">
       <div class="toast" id="toast" role="status" hidden></div>
 
       <section id="view-apps" class="view" aria-labelledby="apps-title">
-        <header class="section-header">
-          <div><h1 id="apps-title">Applications</h1><p class="muted">Deploy and manage your hosted web apps.</p></div>
-          <button id="deploy" class="button primary" type="button"><span aria-hidden="true">＋</span> Deploy app</button>
+        <header class="section-header catalog-title">
+          <h1 id="apps-title">Applications</h1>
         </header>
         <div class="toolbar" id="app-toolbar" hidden>
           <div class="filters" aria-label="Filter applications">
             <button type="button" data-filter="all" aria-pressed="true">All apps</button>
             <button type="button" data-filter="mine" aria-pressed="false">My apps</button>
           </div>
-          <label class="search"><span class="sr-only">Search applications</span><input type="search" id="app-search" placeholder="Search applications" autocomplete="off"></label>
         </div>
         <p id="app-status" class="feedback" role="status"></p>
-        <div id="app-list" class="app-grid"></div>
+        <div class="app-layout">
+          <div id="app-catalog" class="app-catalog" hidden>
+            <div class="catalog-head" aria-hidden="true">
+              <span>Application</span><span>Status</span><span>Revision</span><span>Actions</span>
+            </div>
+            <ul id="app-list" class="app-list" role="list" aria-label="Deployed applications"></ul>
+          </div>
+          <aside id="app-inspector" class="app-inspector" aria-label="Selected application details" hidden></aside>
+        </div>
         <div class="empty" id="app-empty" hidden>
-          <span class="empty-icon icon-apps" aria-hidden="true"></span>
-          <h2 id="app-empty-title">No apps deployed</h2>
-          <p id="app-empty-message" class="muted">Upload an HTML file, a ZIP archive, or a built folder.</p>
-          <button id="empty-deploy" class="button" type="button">Deploy your first app</button>
+          <div class="empty-art" aria-hidden="true"><span class="empty-window"></span></div>
+          <div class="empty-copy">
+            <h2 id="app-empty-title">No apps deployed</h2>
+            <p id="app-empty-message" class="muted">Upload an HTML file, a ZIP archive, or a built folder.</p>
+            <button id="empty-deploy" class="button" type="button">Deploy your first app</button>
+          </div>
         </div>
       </section>
 
@@ -135,6 +169,21 @@
         <section class="panel" aria-label="WebCat users"><ul id="user-list" class="rows"></ul></section>
       </section>
 
+      <section id="view-activity" class="view" aria-labelledby="activity-title" hidden>
+        <header class="section-header">
+          <div><h1 id="activity-title">Activity</h1><p class="muted">Review server events, account actions, and app requests.</p></div>
+        </header>
+        <form id="activity-filters" class="panel activity-filters" aria-label="Filter activity">
+          <label class="activity-search">Search <input type="search" name="search" maxlength="120" autocomplete="off" placeholder="Event, app, user, or IP"></label>
+          <label>Level <select name="level"><option value="">All levels</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option></select></label>
+          <label>Source <select name="source"><option value="">All sources</option><option value="server">Server</option><option value="dashboard">Dashboard</option><option value="apps">Apps</option><option value="mcp">MCP</option></select></label>
+          <label>Results <select name="limit"><option>10</option><option>25</option><option>50</option><option selected>100</option><option>250</option><option>500</option></select></label>
+          <button class="button" type="submit">Refresh</button>
+        </form>
+        <p id="activity-status" class="feedback activity-status" role="status"></p>
+        <ol id="activity-list" class="panel activity-list" role="list" aria-label="Activity events" hidden></ol>
+      </section>
+
       <section id="view-backup" class="view" aria-labelledby="backup-title" hidden>
         <header class="section-header"><div><h1 id="backup-title">Backup</h1><p class="muted">Save a copy of your accounts, apps, and revisions.</p></div></header>
         <div class="pairs">
@@ -150,7 +199,7 @@
       </section>
 
       <section id="view-account" class="view" aria-labelledby="account-title" hidden>
-        <header class="section-header"><div><h1 id="account-title">Account</h1><p id="account-name" class="muted"></p></div></header>
+        <header class="section-header"><div><h1 id="account-title">Account</h1><p id="account-name" class="muted"></p></div><button id="sign-out" type="button" class="button">Sign out</button></header>
         <section class="panel account-panel" aria-labelledby="password-title">
           <h2 id="password-title">Change password</h2>
           <form id="password-form">
