@@ -182,6 +182,17 @@ function startWebcat(instance: string | null) {
     res.status(201).json(await deploy.publish(res.locals.actor, parsed(createInput, req.body)));
   });
   admin.get('/api/apps/:slug', (req, res) => { res.json(deploy.get(res.locals.actor, req.params.slug)); });
+  admin.get('/api/apps/:slug/icon', async (req, res, next) => {
+    const icon = await deploy.icon(req.params.slug);
+    if (!icon) return res.sendStatus(404);
+    res.set({
+      'Content-Type': icon.type,
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'",
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cache-Control': 'private, no-cache',
+    });
+    res.sendFile(icon.file, { cacheControl: false }, error => { if (error) next(error); });
+  });
   admin.post('/api/apps/:slug/update', async (req, res) => {
     res.json(await deploy.publish(res.locals.actor, { ...parsed(updateInput, req.body), replaceSlug: req.params.slug }));
   });

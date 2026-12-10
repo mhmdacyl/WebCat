@@ -83,6 +83,8 @@ For backup files larger than the proxy's normal upload limit, raise the request-
 
 For React, Vue, Svelte, and other frameworks, upload the static output from your build. WebCat recognizes common output folders such as `dist`, `build`, and `out`. For source projects, build or export them first. Upload limits are 100 MiB per package, 500 MiB after ZIP extraction, and 10,000 ZIP entries. Browser install and offline features depend on the app's manifest, service worker, and browser support. PWA installation requirements
 
+The dashboard uses each app's bundled manifest icon or favicon in its original colors. If a package has no supported local icon, WebCat shows the app's initials.
+
 ## Connect Codex, Claude, or ChatGPT
 
 Use `<REMOTE_MCP_ADDRESS>`. All connections inherit the permissions of the WebCat account that created them.
