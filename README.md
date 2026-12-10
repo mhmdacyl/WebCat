@@ -36,7 +36,7 @@ The image comes from the [GitHub Container Registry](https://github.com/mhmdacyl
 
 ## Install on Unraid
 
-Replace `192.168.50.10` in these examples with your Unraid server’s private IPv4 address.
+Replace `<SERVER_LAN_IP>` with the private IPv4 address of your own Unraid server.
 
 1. On a new installation, open Unraid’s **Terminal** and create the appdata directory and setup key. Keep an existing setup key file.
 
@@ -55,12 +55,12 @@ Replace `192.168.50.10` in these examples with your Unraid server’s private IP
    ```
 
 3. In Unraid, go to **Docker → Add Container** and select **WebCat** from the template list. Keep **Appdata** set to `/mnt/user/appdata/webcat`. In **Advanced View**, set **Setup key file** to `/data/setup.key` and leave **First-run setup key** blank when using the file.
-4. Set **LAN dashboard URL** to `http://192.168.50.10:8787`. Append `-p 192.168.50.10:8787:8787/tcp` to the existing **Extra Parameters**. The template’s existing loopback mappings can stay in place. Apply the configuration.
-5. From a browser on the trusted LAN, open `http://192.168.50.10:8787` and follow [first-time setup](#first-time-setup). [Unraid container configuration](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/)
+4. Set **LAN dashboard URL** to `http://<SERVER_LAN_IP>:8787`. Append `-p <SERVER_LAN_IP>:8787:8787/tcp` to the existing **Extra Parameters**. The template’s existing loopback mappings can stay in place. Apply the configuration.
+5. From a browser on the trusted LAN, open the **LAN dashboard URL** you set and follow [first-time setup](#first-time-setup). [Unraid container configuration](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/)
 
 The LAN dashboard lets you configure and manage apps. The default `*.apps.localhost` addresses are previews for a browser on the Docker host. To open hosted apps from another device, set up [HTTPS and DNS](#https-and-dns).
 
-If you run Compose on a separate Linux server, the equivalent trusted-LAN dashboard settings are `WEBCAT_ADMIN_LAN_URL=http://192.168.50.10:8787` and `WEBCAT_ADMIN_PUBLISH_ADDRESS=192.168.50.10`. HTTP carries logins and session cookies without encryption. Use the LAN URL only on a trusted network.
+If you run Compose on a separate Linux server, set `WEBCAT_ADMIN_LAN_URL=http://<SERVER_LAN_IP>:8787` and `WEBCAT_ADMIN_PUBLISH_ADDRESS=<SERVER_LAN_IP>`, using that server’s private address. HTTP carries logins and session cookies without encryption. Use the LAN URL only on a trusted network.
 
 ## First-time setup
 
@@ -84,36 +84,36 @@ Anyone who can reach a published app’s hostname can open it without a WebCat a
 
 ## HTTPS and DNS
 
-Use this setup to run hosted apps on other devices or connect remote MCP clients. Replace every `example.com` hostname with one under your control.
+Use this setup to run hosted apps on other devices or connect remote MCP clients. Replace the angle-bracket placeholders with hostnames under your control. Use separate hostnames for the dashboard and MCP and a separate hostname for each hosted app.
 
 ```dotenv
-WEBCAT_ADMIN_URL=https://pwa.example.com
-WEBCAT_APPS_DOMAIN=apps.example.com
-WEBCAT_MCP_URL=https://mcp.example.com/mcp
+WEBCAT_ADMIN_URL=https://<DASHBOARD_HOST>
+WEBCAT_APPS_DOMAIN=<APPS_DOMAIN>
+WEBCAT_MCP_URL=https://<MCP_HOST>/mcp
 ```
 
 In Unraid, set the corresponding **Dashboard URL**, **Hosted apps domain**, and **MCP URL** fields.
 
 | Proxy hostname | WebCat upstream port | Access |
 | --- | --- | --- |
-| `pwa.example.com` | `8787` | Dashboard, typically on your LAN or VPN |
-| `*.apps.example.com` | `8788` | A separate hostname for each app |
-| `mcp.example.com` | `8789` | MCP tools, OAuth, and temporary upload links |
+| `<DASHBOARD_HOST>` | `8787` | Dashboard, typically on your LAN or VPN |
+| `*.<APPS_DOMAIN>` | `8788` | A separate hostname for each app |
+| `<MCP_HOST>` | `8789` | MCP tools, OAuth, and temporary upload links |
 
-1. Point the relevant DNS names at your HTTPS ingress. Configure a browser-trusted certificate for each hostname and a wildcard certificate for `*.apps.example.com`. To issue a wildcard certificate with Let’s Encrypt, use its DNS-01 challenge. [Let’s Encrypt challenge types](https://letsencrypt.org/docs/challenge-types/)
+1. Point the relevant DNS names at your HTTPS ingress. Configure a browser-trusted certificate for each hostname and a wildcard certificate for `*.<APPS_DOMAIN>`. To issue a wildcard certificate with Let’s Encrypt, use its DNS-01 challenge. [Let’s Encrypt challenge types](https://letsencrypt.org/docs/challenge-types/)
 2. Route the HTTPS hostnames to the ports above. Preserve the original `Host` header, including any port, on all three routes. Use `proxy_set_header Host $http_host;` with NGINX. Forward `Authorization` on the MCP route and route that hostname in full so discovery, OAuth, and upload links reach WebCat.
 3. Keep the three upstream ports private. With a same-host proxy, use loopback. If the proxy runs elsewhere on the LAN, bind only the required ports to the server’s private interface and restrict access to the proxy. With Compose, `WEBCAT_PUBLISH_ADDRESS` changes the default bind address and the dashboard and MCP each have their own publish-address override. In Unraid, add the needed private bindings to **Extra Parameters** as in the LAN install.
 4. Set the proxy’s request-body limit above the 100 MiB upload limit to allow multipart overhead. For example, NGINX can use `client_max_body_size 110m;` on dashboard and MCP routes. If you restore larger backups through the dashboard, raise the limit and timeout for `/api/backup/restore`.
 
 ### Optional short links
 
-Set `WEBCAT_SHARE_URL=https://pwa.example.com` (Unraid **App share URL**) to the exact HTTPS dashboard origin. A link such as `https://pwa.example.com/hello-web` stays in the address bar while the app runs in a frame on its own origin. Choose **Open full app** to install the PWA or use features that require a top-level window.
+Set `WEBCAT_SHARE_URL=https://<DASHBOARD_HOST>` (Unraid **App share URL**) to the exact HTTPS dashboard origin. A link in the form `https://<DASHBOARD_HOST>/<APP_SLUG>` stays in the address bar while the app runs in a frame on its own origin. Choose **Open full app** to install the PWA or use features that require a top-level window.
 
 Short links inherit the dashboard hostname’s network restrictions. If you want public short links with a private dashboard, expose only the intended app paths and keep dashboard access and API routes restricted. Without the optional setting, share links point directly to each app’s hostname.
 
 ### Optional first-level app hostnames
 
-For hosts such as `webcat-hello-web.example.com`, set `WEBCAT_APPS_DOMAIN=example.com` and `WEBCAT_APP_HOST_PREFIX=webcat-`. Configure HTTPS and routing for those app hosts. An apex wildcard matches otherwise undefined subdomains. Exact DNS records take precedence. If you use Cloudflare Tunnel, order exact hosts before any wildcard and put the final catch-all last. On a Cloudflare full setup zone, Universal SSL covers first-level subdomains. [Cloudflare certificate coverage](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/) · [Tunnel routing](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/)
+For first-level hosts in the form `webcat-<APP_SLUG>.<BASE_DOMAIN>`, set `WEBCAT_APPS_DOMAIN=<BASE_DOMAIN>` and `WEBCAT_APP_HOST_PREFIX=webcat-`. Configure HTTPS and routing for those app hosts. An apex wildcard matches otherwise undefined subdomains. Exact DNS records take precedence. If you use Cloudflare Tunnel, order exact hosts before any wildcard and put the final catch-all last. On a Cloudflare full setup zone, Universal SSL covers first-level subdomains. [Cloudflare certificate coverage](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/) · [Tunnel routing](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/)
 
 Changing the app domain or prefix changes the browser origin for existing apps. Browsers keep existing installations and browser storage associated with the old origin.
 
@@ -132,11 +132,11 @@ Clients act with the permissions of the connected WebCat account. The **Connecti
 
 3. Start a new Codex session and ask it to list your WebCat apps. [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
-Use `http://localhost:8789/mcp` when Codex and WebCat run on the same computer. Use `https://mcp.example.com/mcp` for an HTTPS deployment. For a trusted LAN with two devices, set `WEBCAT_MCP_LAN_URL=http://192.168.50.10:8789/mcp`. With Compose, also set `WEBCAT_MCP_PUBLISH_ADDRESS=192.168.50.10` and recreate the container. In Unraid, set **LAN MCP URL** and append `-p 192.168.50.10:8789:8789/tcp` to **Extra Parameters**. LAN HTTP carries tokens and temporary upload links without encryption.
+Use `http://localhost:8789/mcp` when Codex and WebCat run on the same computer. Use `https://<MCP_HOST>/mcp` for an HTTPS deployment. For a trusted LAN with two devices, set `WEBCAT_MCP_LAN_URL=http://<SERVER_LAN_IP>:8789/mcp`. With Compose, also set `WEBCAT_MCP_PUBLISH_ADDRESS=<SERVER_LAN_IP>` and recreate the container. In Unraid, set **LAN MCP URL** and append `-p <SERVER_LAN_IP>:8789:8789/tcp` to **Extra Parameters**. LAN HTTP carries tokens and temporary upload links without encryption.
 
 ### Claude and ChatGPT
 
-Use a publicly reachable HTTPS MCP URL such as `https://mcp.example.com/mcp`.
+Use your publicly reachable HTTPS MCP URL in the form `https://<MCP_HOST>/mcp`.
 
 - **Claude** — Add a custom connector. Choose **API key** with **Authorization: Bearer**, and paste a bearer token created in WebCat just for Claude. [Claude custom connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
 - **ChatGPT** — Set a separate random `WEBCAT_OAUTH_CLIENT_SECRET` in the container, then restart WebCat. Add a custom MCP server with OAuth. Use `webcat-chatgpt` as the client ID unless you configured a different one, along with your configured client secret. If ChatGPT displays a different callback, copy it exactly into `WEBCAT_OAUTH_REDIRECT_URI` and restart WebCat. Generate a one-time code in **Connections** and enter it on the OAuth page. Your ChatGPT workspace must allow custom MCP servers and write tools. [ChatGPT custom MCP](https://developers.openai.com/api/docs/guides/custom-mcp-server)
