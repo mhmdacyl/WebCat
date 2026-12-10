@@ -100,6 +100,7 @@ function showGate(setup, message = '', step = setup ? 'welcome' : 'signin') {
   dialogTask = undefined;
   byId('dialog-fields').replaceChildren();
   byId('app-list').replaceChildren();
+  byId('app-catalog').hidden = true;
   byId('app-toolbar').hidden = true;
   byId('app-empty').hidden = true;
   byId('connection-content').hidden = true;
@@ -216,26 +217,33 @@ function publicUrl(value) {
   }
 }
 
-function appCard(app) {
-  const card = element('article', undefined, 'app-card');
-  const top = element('div', undefined, 'card-top');
+function appRow(app) {
+  const row = element('li', undefined, 'app-row');
+  const identity = element('div', undefined, 'app-identity');
   const symbol = element('span', initials(app.name), 'app-symbol');
   symbol.setAttribute('aria-hidden', 'true');
   symbol.dataset.color = (app.slug.codePointAt(0) || 0) % 5;
+  const name = element('div');
+  name.append(element('h2', app.name), element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner'));
+  identity.append(symbol, name);
+
   const status = element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
-  top.append(symbol, status);
-  const owner = element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner');
   const meta = element('div', undefined, 'app-info');
-  meta.append(element('span', `Revision ${app.revision}`));
-  if (formatSize(app.size)) meta.append(element('span', formatSize(app.size)));
-  if (calendarDate(app.updatedAt)) meta.append(element('span', calendarDate(app.updatedAt)));
-  card.append(top, element('h2', app.name), owner, meta);
+  const updated = calendarDate(app.updatedAt);
+  if (updated) {
+    const updatedAt = element('time', updated, 'app-updated');
+    updatedAt.dateTime = app.updatedAt;
+    meta.append(updatedAt);
+  }
+  const details = [`Revision ${app.revision}`, formatSize(app.size)].filter(Boolean);
+  meta.append(element('span', details.join(' · '), 'app-revision'));
+  row.append(identity, status, meta);
 
   const url = app.enabled ? publicUrl(app.url) : null;
   if (app.owned || url || app.canRemove) {
     const controls = element('div', undefined, 'app-actions');
     if (url) {
-      const open = element('a', 'Open app', 'button primary');
+      const open = element('a', 'Open app', 'button launch-app');
       Object.assign(open, { href: url, rel: 'noopener noreferrer', target: '_blank' });
       open.setAttribute('aria-label', `Open ${app.name} in a new tab`);
       controls.append(open);
@@ -251,9 +259,9 @@ function appCard(app) {
       remove.setAttribute('aria-label', `Remove ${app.name}`);
       controls.append(remove);
     }
-    card.append(controls);
+    row.append(controls);
   }
-  return card;
+  return row;
 }
 
 function renderApps() {
@@ -262,7 +270,8 @@ function renderApps() {
     `${app.name} ${app.slug} ${app.owner}`.toLowerCase().includes(query));
   byId('app-toolbar').hidden = apps.length === 0;
   filters.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.filter === filter)));
-  byId('app-list').replaceChildren(...visible.map(appCard));
+  byId('app-list').replaceChildren(...visible.map(appRow));
+  byId('app-catalog').hidden = visible.length === 0;
   byId('app-empty').hidden = visible.length > 0;
   byId('empty-deploy').hidden = Boolean(query);
   if (query) {
