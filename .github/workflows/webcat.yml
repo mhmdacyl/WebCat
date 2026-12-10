@@ -1,0 +1,86 @@
+name: Check and publish WebCat
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Test Docker image startup
+        run: |
+          docker build --tag webcat:ci .
+          docker run --detach --name webcat-ci \
+            -e WEBCAT_ADMIN_URL=http://localhost:8787 \
+            -e WEBCAT_APPS_DOMAIN=apps.localhost \
+            -e WEBCAT_MCP_URL=http://localhost:8789/mcp \
+            -e WEBCAT_SETUP_KEY=ci-setup-key-not-for-production \
+            -e WEBCAT_OAUTH_CLIENT_SECRET=ci-oauth-secret-not-for-production \
+            webcat:ci
+          for attempt in {1..15}; do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' webcat-ci)" = healthy ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs webcat-ci
+          exit 1
+      - name: Remove test container
+        if: always()
+        run: docker rm --force --volumes webcat-ci || true
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify release version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node -e 'const { version } = require("./package.json"); if (!/^\d+\.\d+\.\d+$/.test(version) || process.env.RELEASE_TAG !== "v" + version) process.exitCode = 1;'
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        id: image
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          labels: ${{ steps.image.outputs.labels }}

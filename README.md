@@ -73,4 +73,3 @@ Both Claude and ChatGPT can publish small HTML documents inline. For a ZIP, open
 Use Node.js 24 and run `npm ci` and `npm test`. For a local server, set a random `WEBCAT_SETUP_KEY`, run `npm run build` followed by `npm start`, and open `<LOCAL_DASHBOARD_ADDRESS>`. Local apps use `*.apps.localhost:8788`, and the local MCP endpoint is `<LOCAL_MCP_ADDRESS>`.
 
 GitHub Actions tests every change. Release tags such as `v0.1.0` publish `linux/amd64` and `linux/arm64` images as `:0.1.0` and `:latest`. To update an installation, pull the image and recreate the container with its existing `/data` volume or Unraid appdata mapping. Back up `/data` with the container stopped to capture both the database and app files together.
-

@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { request } from 'node:http';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { crc32 } from 'node:zlib';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+
+async function freePort() {
+  const server = createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return port;
+}
+
+function zip(files) {
+  const local = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, value] of Object.entries(files)) {
+    const path = Buffer.from(name);
+    const data = Buffer.from(value);
+    const crc = crc32(data);
+    const entry = Buffer.alloc(30);
+    entry.writeUInt32LE(0x04034b50);
+    entry.writeUInt16LE(20, 4);
+    entry.writeUInt32LE(crc, 14);
+    entry.writeUInt32LE(data.length, 18);
+    entry.writeUInt32LE(data.length, 22);
+    entry.writeUInt16LE(path.length, 26);
+    local.push(entry, path, data);
+    const directory = Buffer.alloc(46);
+    directory.writeUInt32LE(0x02014b50);
+    directory.writeUInt16LE(20, 4);
+    directory.writeUInt16LE(20, 6);
+    directory.writeUInt32LE(crc, 16);
+    directory.writeUInt32LE(data.length, 20);
+    directory.writeUInt32LE(data.length, 24);
+    directory.writeUInt16LE(path.length, 28);
+    directory.writeUInt32LE(offset, 42);
+    central.push(directory, path);
+    offset += entry.length + path.length + data.length;
+  }
+  const footer = Buffer.alloc(22);
+  footer.writeUInt32LE(0x06054b50);
+  footer.writeUInt16LE(central.length / 2, 8);
+  footer.writeUInt16LE(central.length / 2, 10);
+  footer.writeUInt32LE(central.reduce((total, file) => total + file.length, 0), 12);
+  footer.writeUInt32LE(offset, 16);
+  return new Blob([...local, ...central, footer], { type: 'application/zip' });
+}
+
+function staticRequest(port, host, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, headers: { Host: `${host}:${port}`, ...headers } }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('Docker entry point hosts PWA revisions and honors account ownership on dashboard and MCP', { timeout: 50_000 }, async t => {
+  const [adminPort, appsPort, mcpPort] = await Promise.all([freePort(), freePort(), freePort()]);
+  const admin = `http://127.0.0.1:${adminPort}`;
+  const mcpOrigin = `http://127.0.0.1:${mcpPort}`;
+  const mcpUrl = new URL('/mcp', mcpOrigin);
+  const dir = await mkdtemp(join(tmpdir(), 'webcat-integration-'));
+  const freshDir = await mkdtemp(join(tmpdir(), 'webcat-restore-'));
+  const setupKey = randomBytes(24).toString('hex');
+  const oauthSecret = randomBytes(24).toString('hex');
+  const callback = 'https://chatgpt.com/connector_platform_oauth_redirect';
+  const password = 'my sample strong password';
+  let service;
+  let logs = '';
+  async function start(dataDir = dir) {
+    service = spawn(process.execPath, ['dist/main.js'], { env: {
+      ...process.env, WEBCAT_BIND_ADDRESS: '127.0.0.1', WEBCAT_DATA_DIR: dataDir,
+      WEBCAT_ADMIN_PORT: String(adminPort), WEBCAT_APPS_PORT: String(appsPort), WEBCAT_MCP_PORT: String(mcpPort),
+      WEBCAT_ADMIN_URL: admin, WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_APPS_DOMAIN: 'apps.localhost',
+      WEBCAT_SETUP_KEY: setupKey, WEBCAT_OAUTH_CLIENT_SECRET: oauthSecret, WEBCAT_OAUTH_REDIRECT_URI: callback,
+    } });
+    for (const stream of [service.stdout, service.stderr]) stream.on('data', chunk => { logs += chunk.toString(); });
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (service.exitCode !== null) break;
+      try { if ((await fetch(`${admin}/healthz`)).ok) return; } catch { /* Wait for the listener. */ }
+      await delay(30);
+    }
+    assert.fail(`WebCat failed to start\n${logs}`);
+  }
+  async function stop() {
+    if (service && service.exitCode === null && service.signalCode === null) {
+      const exited = once(service, 'exit');
+      service.kill();
+      await exited;
+    }
+  }
+  t.after(async () => {
+    await stop();
+    await Promise.all([dir, freshDir].map(item => rm(item, { recursive: true, force: true })));
+  });
+  await start();
+
+  function api(path, { method = 'GET', cookie, body } = {}) {
+    const headers = { Origin: admin, 'X-WebCat-Request': '1' };
+    if (cookie) headers.Cookie = cookie;
+    if (body && !(body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(body);
+    }
+    return fetch(`${admin}/api${path}`, { method, headers, body });
+  }
+  async function json(res, status) {
+    const body = await res.json();
+    assert.equal(res.status, status, `${JSON.stringify(body)}\n${logs}`);
+    return body;
+  }
+  const setup = await api('/setup', { method: 'POST', body: { username: 'webcat-owner', password, setupKey } });
+  let ownerCookie = setup.headers.get('set-cookie').split(';', 1)[0];
+  assert.equal((await json(setup, 201)).user.role, 'owner');
+  const member = await json(await api('/users', { method: 'POST', cookie: ownerCookie, body: { username: 'webcat-member', password } }), 201);
+  const login = await api('/login', { method: 'POST', body: { username: 'webcat-member', password } });
+  const memberCookie = login.headers.get('set-cookie').split(';', 1)[0];
+  assert.equal((await json(login, 200)).user.role, 'member');
+  const token = (await json(await api('/connections/tokens', { method: 'POST', cookie: memberCookie, body: { name: 'Codex' } }), 201)).token;
+
+  async function mcp(authToken) {
+    const client = new Client({ name: 'webcat-integration-test', version: '1.0.0' });
+    const transport = new StreamableHTTPClientTransport(mcpUrl, { requestInit: authToken ? { headers: { Authorization: `Bearer ${authToken}` } } : {} });
+    await client.connect(transport);
+    t.after(() => client.close());
+    return client;
+  }
+  const anonymous = await mcp();
+  const challenge = await anonymous.callTool({ name: 'list_apps' });
+  assert.equal(challenge.isError, true);
+  assert.match(challenge._meta['mcp/www_authenticate'][0], /oauth-protected-resource\/mcp/);
+  const client = await mcp(token);
+  const tools = new Set((await client.listTools()).tools.map(tool => tool.name));
+  assert.ok(tools.has('deploy_app'));
+
+  const createUpload = await client.callTool({ name: 'prepare_upload' });
+  const { uploadId, uploadUrl } = createUpload.structuredContent.result;
+  const manifest = JSON.stringify({ name: 'WebCat PWA', start_url: '/', scope: '/' });
+  const bundle = new FormData();
+  bundle.append('file', zip({ 'dist/index.html': '<link rel="manifest" href="/manifest.webmanifest"><h1>Original PWA</h1>', 'dist/manifest.webmanifest': manifest, 'dist/sw.js': 'self.addEventListener("fetch", () => {});' }), 'pwa.zip');
+  await json(await fetch(uploadUrl, { method: 'POST', body: bundle }), 200);
+  const published = await client.callTool({ name: 'deploy_app', arguments: { uploadId, slug: 'example-pwa', spa: true } });
+  assert.equal(published.isError, undefined, JSON.stringify(published));
+  assert.equal(published.structuredContent.result.name, 'WebCat PWA');
+  const host = 'example-pwa.apps.localhost';
+  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+  assert.match((await staticRequest(appsPort, host, '/manifest.webmanifest')).headers['content-type'], /manifest\+json/);
+  assert.equal((await staticRequest(appsPort, host, '/missing.js')).status, 404);
+  assert.match((await staticRequest(appsPort, host, '/client/route', { Accept: 'text/html' })).text, /Original PWA/);
+  assert.equal((await staticRequest(appsPort, 'unknown.apps.localhost', '/')).status, 404);
+  assert.equal((await fetch(`${mcpOrigin}/api/users`)).status, 404);
+
+  const ownerView = await json(await api('/apps', { cookie: ownerCookie }), 200);
+  assert.equal(ownerView.apps[0].canRemove, true);
+  assert.equal(ownerView.apps[0].owned, false);
+  assert.equal(ownerView.apps[0].url, `http://${host}:${appsPort}/`);
+  assert.equal((await api('/apps/example-pwa/state', { method: 'POST', cookie: ownerCookie, body: { enabled: false } })).status, 403);
+  const updated = await client.callTool({ name: 'update_app', arguments: { slug: 'example-pwa', html: '<h1>New version</h1>', expectedRevision: 1 } });
+  assert.equal(updated.isError, undefined, JSON.stringify(updated));
+  assert.match((await staticRequest(appsPort, host, '/')).text, /New version/);
+  await json(await api('/apps/example-pwa/rollback', { method: 'POST', cookie: memberCookie }), 200);
+  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+
+  const oauthMetadata = await json(await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`), 200);
+  assert.equal(oauthMetadata.issuer, `${mcpOrigin}/`);
+  const verifier = randomBytes(32).toString('base64url');
+  const authUrl = new URL(oauthMetadata.authorization_endpoint);
+  authUrl.search = new URLSearchParams({ client_id: 'webcat-chatgpt', response_type: 'code', redirect_uri: callback,
+    code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
+    resource: mcpUrl.href, scope: 'webcat:manage', state: 'bound-state' });
+  const authorize = await fetch(authUrl);
+  assert.equal(authorize.status, 200);
+  const requestId = (await authorize.text()).match(/name="requestId" value="([^"]+)"/)[1];
+  const { code } = await json(await api('/connections/oauth-code', { method: 'POST', cookie: memberCookie }), 201);
+  const paired = await fetch(`${mcpOrigin}/oauth/pair`, { method: 'POST', headers: { Origin: mcpOrigin }, redirect: 'manual', body: new URLSearchParams({ requestId, code }) });
+  assert.equal(paired.status, 303);
+  const redirect = new URL(paired.headers.get('location'));
+  assert.equal(redirect.searchParams.get('state'), 'bound-state');
+  assert.equal(redirect.searchParams.get('iss'), oauthMetadata.issuer);
+  const exchange = new URLSearchParams({ grant_type: 'authorization_code', code: redirect.searchParams.get('code'),
+    client_id: 'webcat-chatgpt', client_secret: oauthSecret, redirect_uri: callback, code_verifier: verifier, resource: mcpUrl.href });
+  const credentials = await json(await fetch(oauthMetadata.token_endpoint, { method: 'POST', body: exchange }), 200);
+  assert.equal((await fetch(oauthMetadata.token_endpoint, { method: 'POST', body: exchange })).status, 400);
+  const oauthClient = await mcp(credentials.access_token);
+  assert.equal((await oauthClient.callTool({ name: 'list_apps' })).structuredContent.result.length, 1);
+
+  await stop();
+  await start();
+  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+
+  assert.equal((await api('/backup', { cookie: memberCookie })).status, 403);
+  const download = await api('/backup', { cookie: ownerCookie });
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition'), /attachment.*\.zip/i);
+  const archive = await download.blob();
+  assert.ok(archive.size > 100);
+  assert.equal((await api('/apps/example-pwa/state', { method: 'POST', cookie: memberCookie, body: { enabled: false } })).status, 200);
+  assert.equal((await staticRequest(appsPort, host, '/')).status, 404);
+
+  const restore = new FormData();
+  restore.append('confirm', 'RESTORE');
+  restore.append('file', archive, 'backup.zip');
+  assert.equal((await api('/backup/restore', { method: 'POST', cookie: memberCookie, body: restore })).status, 403);
+  assert.equal((await json(await api('/backup/restore', { method: 'POST', cookie: ownerCookie, body: restore }), 202)).restored, true);
+
+  async function waitForRestore() {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try {
+        const status = await api('/session', { cookie: ownerCookie });
+        const session = await status.json();
+        if (!session.setupRequired && !session.user && (await staticRequest(appsPort, host, '/')).status === 200) return;
+      } catch { /* The listeners briefly close during restore. */ }
+      await delay(40);
+    }
+    assert.fail(`WebCat did not apply the backup\n${logs}`);
+  }
+  await waitForRestore();
+  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+  const ownerLogin = await api('/login', { method: 'POST', body: { username: 'webcat-owner', password } });
+  ownerCookie = ownerLogin.headers.get('set-cookie').split(';', 1)[0];
+  assert.equal((await json(ownerLogin, 200)).user.role, 'owner');
+  assert.equal((await api(`/users/${member.user.id}`, { method: 'DELETE', cookie: ownerCookie })).status, 204);
+  assert.equal((await oauthClient.callTool({ name: 'list_apps' })).isError, true);
+  assert.equal((await staticRequest(appsPort, host, '/')).status, 200);
+  assert.equal((await api('/apps/example-pwa', { method: 'DELETE', cookie: ownerCookie })).status, 204);
+  assert.equal((await staticRequest(appsPort, host, '/')).status, 404);
+
+  await stop();
+  await start(freshDir);
+  assert.equal((await json(await api('/session'), 200)).setupRequired, true);
+  const firstRun = new FormData();
+  firstRun.append('setupKey', setupKey);
+  firstRun.append('file', archive, 'backup.zip');
+  assert.equal((await json(await api('/backup/restore', { method: 'POST', body: firstRun }), 202)).restored, true);
+  await waitForRestore();
+  const restoredLogin = await api('/login', { method: 'POST', body: { username: 'webcat-member', password } });
+  assert.equal((await json(restoredLogin, 200)).user.role, 'member');
+});

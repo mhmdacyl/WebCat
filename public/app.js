@@ -1,0 +1,738 @@
+const byId = (id) => document.getElementById(id);
+const dialog = byId('dialog');
+const views = [...document.querySelectorAll('.view')];
+const navigation = [...document.querySelectorAll('[data-view]')];
+const filters = [...document.querySelectorAll('[data-filter]')];
+const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+let user = null;
+let apps = [];
+let filter = 'all';
+let activeView = 'apps';
+let gateStep = 'loading';
+let dialogTask;
+let dialogBusy = false;
+let toastTimer;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function action(text, callback, className = '') {
+  const button = element('button', text, `button ${className}`.trim());
+  button.type = 'button';
+  button.addEventListener('click', callback);
+  return button;
+}
+
+function field(label, control) {
+  const wrapper = element('label', label);
+  wrapper.append(control);
+  return wrapper;
+}
+
+function input(type, properties) {
+  return Object.assign(element('input'), { type, ...properties });
+}
+
+function feedback(node, message = '', kind = '') {
+  node.textContent = message;
+  node.classList.toggle('error', kind === 'error');
+  node.classList.toggle('success', kind === 'success');
+}
+
+function notify(message, error = false) {
+  const toast = byId('toast');
+  clearTimeout(toastTimer);
+  toast.hidden = false;
+  feedback(toast, message, error ? 'error' : '');
+  toastTimer = setTimeout(() => { toast.hidden = true; }, error ? 7000 : 4300);
+}
+
+class RequestError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request(path, method = 'GET', body, signal) {
+  const headers = { Accept: 'application/json' };
+  if (method !== 'GET') headers['X-WebCat-Request'] = '1';
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(body);
+  }
+  const response = await fetch(`/api${path}`, { method, headers, body, signal });
+  const type = response.headers.get('Content-Type') || '';
+  const payload = response.status !== 204 && type.includes('json') ? await response.json() : undefined;
+  if (!response.ok) throw new RequestError(response.status, payload?.error || `WebCat returned an error (${response.status}).`);
+  return payload;
+}
+
+function displayError(node, error) {
+  if (error.status === 401 && user) {
+    showGate(false, 'Your session ended. Sign in to continue.');
+    return;
+  }
+  feedback(node, error instanceof TypeError ? 'Could not connect to WebCat. Try again.' : error.message, 'error');
+}
+
+function values(form) {
+  return Object.fromEntries(new FormData(form));
+}
+
+function initials(name) {
+  const words = name.trim().split(/[\s_-]+/).filter(Boolean);
+  if (!words.length) return 'W';
+  return [...words[0]].slice(0, 1).join('').toUpperCase();
+}
+
+function showGate(setup, message = '', step = setup ? 'welcome' : 'signin') {
+  user = null;
+  apps = [];
+  clearSecrets();
+  if (dialog.open) dialog.close();
+  dialogTask = undefined;
+  byId('dialog-fields').replaceChildren();
+  byId('app-list').replaceChildren();
+  byId('app-toolbar').hidden = true;
+  byId('app-empty').hidden = true;
+  byId('connection-content').hidden = true;
+  byId('token-list').replaceChildren();
+  byId('user-list').replaceChildren();
+  byId('password-form').reset();
+  byId('token-form').reset();
+  byId('workspace').hidden = true;
+  byId('gate').hidden = false;
+  showGateStep(step, message);
+}
+
+function showGateStep(step, message = '') {
+  gateStep = step;
+  byId('gate').dataset.step = step;
+  const setup = step === 'setup';
+  const signingIn = step === 'signin';
+  const firstRestore = step === 'restore';
+  const form = byId('signin');
+  form.hidden = !setup && !signingIn;
+  byId('welcome-actions').hidden = step !== 'welcome';
+  byId('first-restore').hidden = !firstRestore;
+  byId('back-welcome').hidden = !setup && !firstRestore;
+  byId('retry-session').hidden = true;
+  form.reset();
+  byId('first-restore').reset();
+  form.elements.password.autocomplete = setup ? 'new-password' : 'current-password';
+  form.elements.password.minLength = setup ? 12 : 0;
+  form.elements.setupKey.disabled = !setup;
+  form.elements.setupKey.required = setup;
+  byId('setup-key').hidden = !setup;
+  const headings = {
+    loading: ['Connecting to WebCat', ''],
+    unavailable: ['Connection unavailable', ''],
+    signin: ['Sign in to WebCat', ''],
+    welcome: ['Welcome to WebCat', 'Start a new installation or bring your apps and accounts back from a backup.'],
+    setup: ['Set up WebCat', 'Create the Owner account using the setup key from your installation.'],
+    restore: ['Restore from Backup', 'Use the setup key from this installation and a WebCat backup ZIP.'],
+    restarting: ['Restoring WebCat', 'WebCat will be briefly unavailable while it loads the backup.'],
+  };
+  byId('gate-title').textContent = headings[step][0];
+  byId('gate-description').textContent = headings[step][1];
+  byId('signin-action').textContent = setup ? 'Create Owner account' : 'Sign in';
+  byId('retry-session').textContent = step === 'restarting' ? 'Check again' : 'Try again';
+  feedback(byId('gate-status'), message);
+  const target = setup || signingIn ? form.elements.username : firstRestore ? byId('first-restore').elements.setupKey : byId('gate-title');
+  target.focus();
+}
+
+function showWorkspace(actor) {
+  user = actor;
+  apps = [];
+  filter = 'all';
+  byId('app-search').value = '';
+  byId('gate').hidden = true;
+  byId('workspace').hidden = false;
+  byId('toast').hidden = true;
+  byId('identity-name').textContent = user.username;
+  byId('avatar').textContent = initials(user.username);
+  byId('identity-role').textContent = user.role === 'owner' ? 'Owner' : 'Member';
+  byId('account-name').textContent = user.username;
+  byId('user-nav').hidden = user.role !== 'owner';
+  byId('backup-nav').hidden = user.role !== 'owner';
+  byId('password-form').reset();
+  feedback(byId('password-status'));
+  navigate('apps');
+}
+
+async function loadSession() {
+  showGateStep('loading');
+  try {
+    const session = await request('/session');
+    if (session.user) showWorkspace(session.user);
+    else showGate(session.setupRequired);
+  } catch (error) {
+    showGateStep('unavailable');
+    displayError(byId('gate-status'), error);
+    byId('retry-session').hidden = false;
+  }
+}
+
+function navigate(target) {
+  if ((target === 'users' || target === 'backup') && user.role !== 'owner') return;
+  if (target !== 'connections') clearSecrets();
+  activeView = target;
+  views.forEach((section) => { section.hidden = section.id !== `view-${target}`; });
+  navigation.forEach((button) => {
+    if (button.dataset.view === target) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+  if (target === 'apps') void loadApps();
+  if (target === 'connections') void loadConnections();
+  if (target === 'users') void loadUsers();
+}
+
+function formatSize(bytes) {
+  if (!Number.isFinite(bytes)) return '';
+  if (bytes < 1024) return `${numberFormat.format(bytes)} B`;
+  if (bytes < 1048576) return `${numberFormat.format(bytes / 1024)} KB`;
+  return `${numberFormat.format(bytes / 1048576)} MB`;
+}
+
+function calendarDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : dateFormat.format(date);
+}
+
+function publicUrl(value) {
+  try {
+    const parsed = new URL(value);
+    return ['http:', 'https:'].includes(parsed.protocol) ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function appCard(app) {
+  const card = element('article', undefined, 'app-card');
+  const top = element('div', undefined, 'card-top');
+  const symbol = element('span', initials(app.name), 'app-symbol');
+  symbol.setAttribute('aria-hidden', 'true');
+  symbol.dataset.color = (app.slug.codePointAt(0) || 0) % 5;
+  const status = element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
+  top.append(symbol, status);
+  const owner = element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner');
+  const meta = element('div', undefined, 'app-info');
+  meta.append(element('span', `Revision ${app.revision}`));
+  if (formatSize(app.size)) meta.append(element('span', formatSize(app.size)));
+  if (calendarDate(app.updatedAt)) meta.append(element('span', calendarDate(app.updatedAt)));
+  card.append(top, element('h2', app.name), owner, meta);
+
+  const url = app.enabled ? publicUrl(app.url) : null;
+  if (app.owned || url || app.canRemove) {
+    const controls = element('div', undefined, 'app-actions');
+    if (url) {
+      const open = element('a', 'Open app', 'button primary');
+      Object.assign(open, { href: url, rel: 'noopener noreferrer', target: '_blank' });
+      open.setAttribute('aria-label', `Open ${app.name} in a new tab`);
+      controls.append(open);
+    }
+    if (app.owned) {
+      const update = action('Update', () => selectPackage(app));
+      update.setAttribute('aria-label', `Update ${app.name}`);
+      const manage = action('Manage', () => manageApp(app));
+      manage.setAttribute('aria-label', `Manage ${app.name}`);
+      controls.append(update, manage);
+    } else if (app.canRemove) {
+      const remove = action('Remove app', () => removeApp(app), 'danger');
+      remove.setAttribute('aria-label', `Remove ${app.name}`);
+      controls.append(remove);
+    }
+    card.append(controls);
+  }
+  return card;
+}
+
+function renderApps() {
+  const query = byId('app-search').value.trim().toLowerCase();
+  const visible = apps.filter((app) => (filter !== 'mine' || app.owned) &&
+    `${app.name} ${app.slug} ${app.owner}`.toLowerCase().includes(query));
+  byId('app-toolbar').hidden = apps.length === 0;
+  filters.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.filter === filter)));
+  byId('app-list').replaceChildren(...visible.map(appCard));
+  byId('app-empty').hidden = visible.length > 0;
+  byId('empty-deploy').hidden = Boolean(query);
+  if (query) {
+    byId('app-empty-title').textContent = 'No matching apps';
+    byId('app-empty-message').textContent = 'Try another name or username.';
+  } else {
+    byId('app-empty-title').textContent = filter === 'mine' ? 'You haven’t deployed any apps' : 'No apps deployed';
+    byId('app-empty-message').textContent = 'Upload an HTML file, a ZIP archive, or a built folder.';
+  }
+}
+
+async function loadApps() {
+  const actor = user;
+  const status = byId('app-status');
+  feedback(status, 'Loading applications…');
+  byId('app-list').setAttribute('aria-busy', 'true');
+  byId('app-empty').hidden = true;
+  try {
+    const result = await request('/apps');
+    if (user !== actor) return;
+    apps = result.apps;
+    renderApps();
+    feedback(status);
+  } catch (error) {
+    if (user === actor) displayError(status, error);
+  } finally {
+    byId('app-list').removeAttribute('aria-busy');
+  }
+}
+
+function openDialog(title, content, confirm, submit, danger = false) {
+  byId('dialog-title').textContent = title;
+  byId('dialog-fields').replaceChildren(...content);
+  byId('dialog-confirm').textContent = confirm || '';
+  byId('dialog-confirm').hidden = !confirm;
+  byId('dialog-confirm').className = `button ${danger ? 'danger-fill' : 'primary'}`;
+  byId('dialog-cancel').textContent = confirm ? 'Cancel' : 'Close';
+  feedback(byId('dialog-status'));
+  dialogTask = submit;
+  if (!dialog.open) dialog.showModal();
+  const focus = byId('dialog-fields').querySelector('input:not([type=checkbox]), select, button') || byId('dialog-cancel');
+  if (document.activeElement !== focus) focus.focus();
+}
+
+function setDialogBusy(busy) {
+  dialogBusy = busy;
+  byId('dialog-fields').disabled = busy;
+  byId('dialog-close').disabled = busy;
+  byId('dialog-cancel').disabled = busy;
+  byId('dialog-confirm').disabled = busy;
+}
+
+function selectPackage(app) {
+  const packageType = element('select');
+  const fileOption = element('option', 'HTML file or ZIP archive');
+  fileOption.value = 'file';
+  const folderOption = element('option', 'Built folder');
+  folderOption.value = 'folder';
+  packageType.append(fileOption, folderOption);
+
+  const file = input('file', { required: true, accept: '.html,.htm,.zip' });
+  const folder = input('file', { multiple: true, required: true, disabled: true });
+  folder.setAttribute('webkitdirectory', '');
+  if (!('webkitdirectory' in folder)) folderOption.disabled = true;
+  const fileField = field('Package file', file);
+  const folderField = field('Choose folder', folder);
+  folderField.hidden = true;
+  packageType.addEventListener('change', () => {
+    const isFolder = packageType.value === 'folder';
+    fileField.hidden = isFolder;
+    file.disabled = isFolder;
+    folderField.hidden = !isFolder;
+    folder.disabled = !isFolder;
+  });
+
+  openDialog(app ? `Update ${app.name}` : 'Deploy an app', [field('Package type', packageType), fileField, folderField], 'Upload', async () => {
+    const isFolder = packageType.value === 'folder';
+    const selected = isFolder ? [...folder.files] : [...file.files];
+    if (!selected.length) throw new Error('Choose a package to upload.');
+    const fileName = selected[0].name;
+    if (!isFolder && !/\.(zip|html?)$/i.test(fileName)) throw new Error('Choose an HTML file or ZIP archive.');
+    const packageBody = new FormData();
+    packageBody.append('kind', isFolder ? 'folder' : /\.zip$/i.test(fileName) ? 'zip' : 'html');
+    selected.forEach((item) => packageBody.append('file', item, item.webkitRelativePath || item.name));
+    feedback(byId('dialog-status'), 'Uploading and checking the package…');
+    const staged = await request('/apps/import', 'POST', packageBody);
+    return () => configureDeployment(app, staged, isFolder ? selected[0].webkitRelativePath.split('/')[0] : fileName.replace(/\.[^.]+$/, ''));
+  });
+}
+
+function configureDeployment(app, staged, suggestedName) {
+  const name = input('text', { value: (staged.name || suggestedName || '').slice(0, 100), maxLength: 100, required: true });
+  const slug = input('text', { maxLength: 63, pattern: '[a-z0-9]+(?:-[a-z0-9]+)*', placeholder: 'Generated from app name', autoCapitalize: 'off', spellcheck: false });
+  const spa = input('checkbox', { checked: app?.spa || false });
+  const spaLabel = element('label', undefined, 'checkbox');
+  spaLabel.append(spa, element('span', 'Use single-page app routing'));
+  const entry = element('select');
+  for (const path of staged.entries) {
+    const option = element('option', path);
+    option.value = path;
+    entry.append(option);
+  }
+  const content = [];
+  if (!app) content.push(field('App name', name), field('URL slug', slug));
+  if (staged.entries.length > 1) content.push(field('Launch page', entry));
+  content.push(spaLabel);
+  openDialog(app ? `Publish update for ${app.name}` : 'Publish app', content, app ? 'Publish update' : 'Publish app', async () => {
+    const body = { uploadId: staged.uploadId, spa: spa.checked };
+    if (staged.entries.length > 1) body.entry = entry.value;
+    if (app) body.expectedRevision = app.revision;
+    else {
+      body.name = name.value.trim();
+      if (!body.name) throw new Error('Enter an app name.');
+      if (slug.value) body.slug = slug.value;
+    }
+    const path = app ? `/apps/${encodeURIComponent(app.slug)}/update` : '/apps';
+    await request(path, 'POST', body);
+    notify(app ? `Updated ${app.name}.` : `Published ${body.name}.`);
+    if (!app) {
+      filter = 'all';
+      byId('app-search').value = '';
+    }
+    void loadApps();
+  });
+}
+
+function confirmDialog(title, description, label, onConfirm, danger = false) {
+  openDialog(title, [element('p', description)], label, onConfirm, danger);
+}
+
+function manageApp(app) {
+  const path = `/apps/${encodeURIComponent(app.slug)}`;
+  const actions = element('div', undefined, 'manage-options');
+  actions.append(action(app.enabled ? 'Disable app' : 'Enable app', () => {
+    const verb = app.enabled ? 'Disable' : 'Enable';
+    confirmDialog(`${verb} ${app.name}?`, app.enabled ? 'The app will stop serving its public URL.' : 'The app will become available at its public URL.', `${verb} app`, async () => {
+      await request(`${path}/state`, 'POST', { enabled: !app.enabled });
+      notify(`${app.name} ${app.enabled ? 'disabled' : 'enabled'}.`);
+      void loadApps();
+    });
+  }));
+  if (app.canRollback) {
+    actions.append(action('Roll back', () => {
+      confirmDialog(`Roll back ${app.name}?`, 'The previous revision will become active at the same URL.', 'Roll back', async () => {
+        await request(`${path}/rollback`, 'POST');
+        notify(`Rolled back ${app.name}.`);
+        void loadApps();
+      });
+    }));
+  }
+  if (app.canRemove) actions.append(action('Remove app', () => removeApp(app), 'danger'));
+  openDialog(`Manage ${app.name}`, [actions]);
+}
+
+function removeApp(app) {
+  confirmDialog(`Remove ${app.name}?`, 'This removes the deployment and its saved revisions.', 'Remove app', async () => {
+    await request(`/apps/${encodeURIComponent(app.slug)}`, 'DELETE');
+    notify(`Removed ${app.name}.`);
+    void loadApps();
+  }, true);
+}
+
+async function loadUsers() {
+  const actor = user;
+  const status = byId('user-status');
+  feedback(status, 'Loading users…');
+  try {
+    const { users } = await request('/users');
+    if (user !== actor) return;
+    const rows = users.map((member) => {
+      const row = element('li');
+      const label = element('div', undefined, 'row-label');
+      label.append(element('strong', member.username), element('small', member.role === 'owner' ? 'Owner' : 'Member'));
+      row.append(label);
+      if (member.role !== 'owner') row.append(action('Remove user', () => removeUser(member), 'danger'));
+      return row;
+    });
+    byId('user-list').replaceChildren(...rows);
+    feedback(status);
+  } catch (error) {
+    if (user === actor) displayError(status, error);
+  }
+}
+
+function addUser() {
+  const username = input('text', { required: true, autoComplete: 'off', minLength: 3, maxLength: 32, autoCapitalize: 'off', spellcheck: false });
+  const password = input('password', { required: true, autoComplete: 'new-password', minLength: 12, maxLength: 128 });
+  openDialog('Add user', [field('Username', username), field('Initial password', password)], 'Add user', async () => {
+    await request('/users', 'POST', { username: username.value, password: password.value });
+    notify(`Added ${username.value.trim()}.`);
+    void loadUsers();
+  });
+}
+
+function removeUser(member) {
+  confirmDialog(`Remove ${member.username}?`, 'This revokes their WebCat sign-in and MCP credentials.', 'Remove user', async () => {
+    await request(`/users/${member.id}`, 'DELETE');
+    notify(`Removed ${member.username}.`);
+    void loadUsers();
+  }, true);
+}
+
+async function uploadBackup(file, proof) {
+  const body = new FormData();
+  for (const [name, value] of Object.entries(proof)) body.append(name, value);
+  body.append('file', file);
+  const result = await request('/backup/restore', 'POST', body);
+  if (!result?.restored) throw new Error('WebCat did not confirm the restore. Check your backup and try again.');
+}
+
+async function waitForRestoredSession() {
+  const retry = byId('retry-session');
+  retry.hidden = true;
+  feedback(byId('gate-status'), 'Waiting for WebCat to reconnect…');
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    try {
+      const session = await request('/session', 'GET', undefined, AbortSignal.timeout(3000));
+      if (session.setupRequired === false && !session.user) {
+        showGate(false, 'Backup restored. Sign in with an account from the backup and reconnect your MCP clients.');
+        return;
+      }
+    } catch {
+      // The listener can be briefly unreachable while WebCat loads the backup.
+    }
+  }
+  feedback(byId('gate-status'), 'WebCat hasn’t confirmed the restore. Check again or reload the dashboard to see its current state.');
+  retry.hidden = false;
+}
+
+function beginRestore() {
+  showGate(false, '', 'restarting');
+  void waitForRestoredSession();
+}
+
+function restoreExisting() {
+  const file = input('file', { required: true, accept: '.zip,application/zip' });
+  const confirm = input('text', { required: true, pattern: 'RESTORE', maxLength: 7, autoCapitalize: 'characters', spellcheck: false });
+  const warning = element('p', 'This replaces the current accounts, apps, and revisions. You’ll sign in with an account from the backup and set up your MCP connections again.', 'warning-note');
+  openDialog('Restore from Backup', [warning, field('WebCat backup ZIP', file), field('Type RESTORE to confirm', confirm)], 'Restore backup', async () => {
+    feedback(byId('dialog-status'), 'Uploading and checking the backup…');
+    await uploadBackup(file.files[0], { confirm: confirm.value });
+    return beginRestore;
+  }, true);
+}
+
+function clearSecrets() {
+  for (const id of ['token-artifact', 'oauth-artifact']) {
+    const node = byId(id);
+    node.hidden = true;
+    node.replaceChildren();
+  }
+}
+
+async function copy(node, label) {
+  try {
+    await navigator.clipboard.writeText(node.textContent);
+    notify(`Copied ${label}.`);
+  } catch {
+    const selection = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    notify(`Selected ${label}. Copy the text to your clipboard.`);
+  }
+}
+
+function showSecret(node, title, note, value) {
+  const copyRow = element('div', undefined, 'copy-row');
+  const code = element('code', value);
+  copyRow.append(code, action('Copy', () => void copy(code, title.toLowerCase())));
+  node.replaceChildren(element('strong', title), element('p', note), copyRow);
+  node.hidden = false;
+}
+
+function renderTokens(tokens) {
+  const rows = tokens.map((token) => {
+    const row = element('li');
+    const label = element('div', undefined, 'row-label');
+    label.append(element('strong', token.name), element('small', calendarDate(token.createdAt)));
+    row.append(label, action('Revoke', () => {
+      confirmDialog(`Revoke ${token.name}?`, 'The client using this token will lose access to WebCat.', 'Revoke token', async () => {
+        await request(`/connections/tokens/${token.id}`, 'DELETE');
+        clearSecrets();
+        notify('Revoked the token.');
+        await loadConnections();
+      }, true);
+    }, 'danger'));
+    return row;
+  });
+  byId('token-list').replaceChildren(...rows);
+  byId('token-empty').hidden = tokens.length !== 0;
+}
+
+async function loadConnections() {
+  const actor = user;
+  const status = byId('connection-status');
+  feedback(status, 'Loading connections…');
+  try {
+    const [config, { tokens }] = await Promise.all([request('/config'), request('/connections/tokens')]);
+    if (user !== actor) return;
+    byId('mcp-url').textContent = config.mcpUrl;
+    byId('oauth-client-id').textContent = config.oauthClientId;
+    byId('oauth-client-row').hidden = !config.oauthConfigured;
+    byId('pair-chatgpt').hidden = !config.oauthConfigured;
+    byId('oauth-help').textContent = config.oauthConfigured
+      ? 'Set up the MCP endpoint using OAuth, then enter a pairing code on the WebCat authorization screen.'
+      : 'Ask the server administrator to configure ChatGPT OAuth.';
+    renderTokens(tokens);
+    byId('connection-content').hidden = false;
+    feedback(status);
+  } catch (error) {
+    if (user === actor) displayError(status, error);
+  }
+}
+
+navigation.forEach((button) => button.addEventListener('click', () => navigate(button.dataset.view)));
+filters.forEach((button) => button.addEventListener('click', () => {
+  filter = button.dataset.filter;
+  renderApps();
+}));
+byId('app-search').addEventListener('input', renderApps);
+byId('deploy').addEventListener('click', () => selectPackage());
+byId('empty-deploy').addEventListener('click', () => selectPackage());
+byId('add-user').addEventListener('click', addUser);
+byId('start-setup').addEventListener('click', () => showGateStep('setup'));
+byId('start-restore').addEventListener('click', () => showGateStep('restore'));
+byId('back-welcome').addEventListener('click', () => showGateStep('welcome'));
+byId('retry-session').addEventListener('click', () => {
+  if (gateStep === 'restarting') void waitForRestoredSession();
+  else void loadSession();
+});
+byId('restore-existing').addEventListener('click', restoreExisting);
+byId('copy-endpoint').addEventListener('click', () => void copy(byId('mcp-url'), 'MCP URL'));
+byId('copy-client').addEventListener('click', () => void copy(byId('oauth-client-id'), 'client ID'));
+for (const id of ['dialog-close', 'dialog-cancel']) byId(id).addEventListener('click', () => dialog.close());
+dialog.addEventListener('cancel', (event) => { if (dialogBusy) event.preventDefault(); });
+
+byId('dialog-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (dialogBusy || !dialogTask) return;
+  setDialogBusy(true);
+  feedback(byId('dialog-status'), 'Working…');
+  try {
+    const next = await dialogTask();
+    setDialogBusy(false);
+    if (next) next();
+    else dialog.close();
+  } catch (error) {
+    displayError(byId('dialog-status'), error);
+  } finally {
+    setDialogBusy(false);
+  }
+});
+
+byId('signin').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const credentials = values(form);
+  const fields = byId('signin-fields');
+  const setup = gateStep === 'setup';
+  const back = byId('back-welcome');
+  fields.disabled = true;
+  back.disabled = true;
+  feedback(byId('gate-status'), setup ? 'Creating your account…' : 'Signing in…');
+  try {
+    await request(setup ? '/setup' : '/login', 'POST', credentials);
+    form.reset();
+    await loadSession();
+  } catch (error) {
+    displayError(byId('gate-status'), error);
+  } finally {
+    fields.disabled = false;
+    back.disabled = false;
+  }
+});
+
+byId('first-restore').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const fields = byId('first-restore-fields');
+  const back = byId('back-welcome');
+  fields.disabled = true;
+  back.disabled = true;
+  feedback(byId('gate-status'), 'Uploading and checking the backup…');
+  try {
+    await uploadBackup(form.elements.file.files[0], { setupKey: form.elements.setupKey.value });
+    beginRestore();
+  } catch (error) {
+    displayError(byId('gate-status'), error);
+  } finally {
+    fields.disabled = false;
+    back.disabled = false;
+  }
+});
+
+byId('sign-out').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await request('/logout', 'POST');
+    showGate(false, 'Signed out.');
+  } catch (error) {
+    if (error.status === 401) showGate(false);
+    else notify(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId('password-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const status = byId('password-status');
+  const { currentPassword, newPassword, confirmPassword } = values(form);
+  if (newPassword !== confirmPassword) {
+    feedback(status, 'The new passwords must match.', 'error');
+    return;
+  }
+  byId('password-fields').disabled = true;
+  feedback(status, 'Saving your new password…');
+  try {
+    await request('/password', 'POST', { currentPassword, newPassword });
+    form.reset();
+    const session = await request('/session');
+    if (session.user) feedback(status, 'Password changed.', 'success');
+    else showGate(false, 'Password changed. Sign in with your new password.');
+  } catch (error) {
+    displayError(status, error);
+  } finally {
+    byId('password-fields').disabled = false;
+  }
+});
+
+byId('token-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector('button');
+  const actor = user;
+  const { name } = values(form);
+  button.disabled = true;
+  try {
+    const { token } = await request('/connections/tokens', 'POST', { name });
+    form.reset();
+    if (user === actor && activeView === 'connections') {
+      showSecret(byId('token-artifact'), 'Bearer token', 'Copy it now. WebCat only shows it once.', token);
+    }
+    await loadConnections();
+  } catch (error) {
+    if (user === actor) displayError(byId('connection-status'), error);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId('pair-chatgpt').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  const actor = user;
+  button.disabled = true;
+  try {
+    const { code, expiresAt } = await request('/connections/oauth-code', 'POST');
+    if (user !== actor || activeView !== 'connections') return;
+    const expiry = new Date(expiresAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    showSecret(byId('oauth-artifact'), 'Pairing code', `Use this code once, before ${expiry}.`, code);
+  } catch (error) {
+    if (user === actor) displayError(byId('connection-status'), error);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+void loadSession();

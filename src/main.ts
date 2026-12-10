@@ -1,0 +1,236 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { z } from 'zod';
+import { createAccounts } from './accounts.js';
+import { createBackups } from './backup.js';
+import { createDeployments } from './deployments.js';
+import { browserOnly, exactHost, handleError, httpError, noStore } from './http.js';
+import { createMcp } from './mcp.js';
+import { createOAuth } from './oauth.js';
+import { createStorage } from './storage.js';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const publicDir = join(root, 'public');
+const configuration = process.env;
+
+function port(value: string | undefined, fallback: number) {
+  const number = Number(value ?? fallback);
+  if (!Number.isInteger(number) || number < 1 || number > 65535) throw new Error('WebCat ports must be between 1 and 65535.');
+  return number;
+}
+
+function secret(name: string) {
+  const file = configuration[`${name}_FILE`];
+  const value = configuration[name];
+  if (file && value) throw new Error(`Set ${name} or ${name}_FILE individually.`);
+  return file ? readFileSync(file, 'utf8').trimEnd() : value || '';
+}
+
+function endpoint(value: string, path: string, name: string) {
+  const url = new URL(value);
+  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname.endsWith('.localhost');
+  if ((url.protocol !== 'https:' && !(local && url.protocol === 'http:')) || url.pathname !== path ||
+    url.username || url.password || url.search || url.hash) throw new Error(`Set ${name} to an HTTPS URL with the expected path ${path}.`);
+  return url;
+}
+
+function secureHeaders(app: express.Express) {
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.set({
+      'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'",
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+    });
+    next();
+  });
+}
+
+function parsed<T>(schema: z.ZodType<T>, payload: unknown) {
+  const result = schema.safeParse(payload);
+  if (!result.success) throw httpError(400, result.error.issues.map(issue => `${issue.path.join('.') || 'Request'} ${issue.message}`).join('. '));
+  return result.data;
+}
+
+const adminPort = port(configuration.WEBCAT_ADMIN_PORT, 8787);
+const appsPort = port(configuration.WEBCAT_APPS_PORT, 8788);
+const mcpPort = port(configuration.WEBCAT_MCP_PORT, 8789);
+const adminUrl = endpoint(configuration.WEBCAT_ADMIN_URL || `http://localhost:${adminPort}`, '/', 'WEBCAT_ADMIN_URL');
+const mcpUrl = endpoint(configuration.WEBCAT_MCP_URL || `http://localhost:${mcpPort}/mcp`, '/mcp', 'WEBCAT_MCP_URL');
+const appsDomain = (configuration.WEBCAT_APPS_DOMAIN || 'apps.localhost').toLowerCase();
+const localApps = appsDomain.endsWith('.localhost');
+const oauthRedirect = configuration.WEBCAT_OAUTH_REDIRECT_URI || 'https://chatgpt.com/connector_platform_oauth_redirect';
+const oauthSecret = secret('WEBCAT_OAUTH_CLIENT_SECRET');
+const oauthClientId = configuration.WEBCAT_OAUTH_CLIENT_ID || 'webcat-chatgpt';
+const setupKey = secret('WEBCAT_SETUP_KEY');
+const dataRoot = resolve(configuration.WEBCAT_DATA_DIR || 'data');
+
+if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/.test(appsDomain)) {
+  throw new Error('Set WEBCAT_APPS_DOMAIN to an app domain without a leading wildcard.');
+}
+if ([adminUrl.hostname, mcpUrl.hostname].some(host => host === appsDomain || host.endsWith(`.${appsDomain}`))) {
+  throw new Error('Use separate hostnames for app hosting and the WebCat dashboard and MCP service.');
+}
+if (new Set([adminPort, appsPort, mcpPort]).size !== 3) throw new Error('WebCat listeners each need a distinct port.');
+if (oauthSecret && (oauthSecret.length < 24 || new URL(oauthRedirect).protocol !== 'https:')) {
+  throw new Error('ChatGPT OAuth requires a secret of at least 24 characters and an HTTPS redirect URI.');
+}
+
+const storage = createStorage(dataRoot);
+const bind = configuration.WEBCAT_BIND_ADDRESS || '127.0.0.1';
+const setupDigest = createHash('sha256').update(setupKey).digest();
+const setupMatches = (value: string) => setupKey.length >= 24 && timingSafeEqual(setupDigest, createHash('sha256').update(value).digest());
+let restoring = false;
+let stopping = false;
+
+function startWebcat(instance: string | null) {
+  const dataDir = storage.activeDirectory(instance);
+  const db = new DatabaseSync(join(dataDir, 'webcat.sqlite'));
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  const accounts = createAccounts(db, { adminOrigin: adminUrl.origin, secureCookies: adminUrl.protocol === 'https:', setupKey });
+  if (!accounts.hasOwner() && setupKey.length < 24) throw new Error('Set a WEBCAT_SETUP_KEY of at least 24 characters for first-Owner setup.');
+  const deploy = createDeployments(db, {
+    dataDir, appsDomain, appScheme: localApps ? 'http' : 'https', appPort: localApps ? appsPort : undefined,
+    isActiveUser: id => Boolean(accounts.getActor(id)),
+  });
+  const oauth = createOAuth(db, accounts, mcpUrl, { clientId: oauthClientId, clientSecret: oauthSecret, redirectUri: oauthRedirect });
+  const backup = createBackups(db, { dataDir, dataRoot, pinRevisions: deploy.pinRevisions });
+
+  const admin = express();
+  secureHeaders(admin);
+  admin.get('/healthz', (_req, res) => { res.type('text').send('ok'); });
+  admin.use(exactHost(adminUrl.host));
+  admin.use('/api', noStore, browserOnly(adminUrl.origin), express.json({ limit: '32kb' }));
+  admin.post('/api/backup/restore', async (req, res) => {
+    const initial = !accounts.hasOwner();
+    const actor = accounts.getSession(req);
+    if (!initial && !actor) throw httpError(401, 'Sign in to WebCat first.');
+    if (!initial && actor?.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can restore a backup.');
+    if (restoring || stopping) throw httpError(409, 'WebCat is already preparing a restore.');
+    if (!req.is('multipart/form-data')) throw httpError(415, 'Choose a WebCat backup ZIP.');
+    restoring = true;
+    let staged: string | undefined;
+    try {
+      staged = await backup.stageRestore(req, initial, setupMatches);
+      if ((initial && accounts.hasOwner()) || (!initial && accounts.getSession(req)?.role !== 'owner')) {
+        throw httpError(409, 'The account state changed during upload. Sign in as Owner and try the restore again.');
+      }
+      const next = storage.install(staged);
+      storage.activate(next);
+      res.status(202).json({ restored: true, restarting: true });
+      setImmediate(() => { void reloadInstance(instance, next); });
+    } catch (error) {
+      restoring = false;
+      if (staged) await rm(staged, { recursive: true, force: true });
+      throw error;
+    }
+  });
+  admin.use('/api', accounts.router);
+  admin.use('/api', (req, res, next) => {
+    const actor = accounts.getSession(req);
+    if (!actor) throw httpError(401, 'Sign in to WebCat first.');
+    res.locals.actor = actor;
+    next();
+  });
+
+  const appFields = {
+    uploadId: z.string().min(1).max(100), entry: z.string().min(1).max(512).optional(), spa: z.boolean().optional(),
+  };
+  const createInput = z.object({ ...appFields, name: z.string().trim().min(1).max(120).optional(), slug: z.string().trim().min(1).max(63).optional() });
+  const updateInput = z.object({ ...appFields, expectedRevision: z.number().int().positive().optional() });
+  admin.get('/api/config', (_req, res) => {
+    res.json({ mcpUrl: mcpUrl.href, oauthClientId, oauthConfigured: oauth.enabled });
+  });
+  admin.get('/api/backup', async (_req, res) => {
+    if (res.locals.actor.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can export a backup.');
+    await backup.exportTo(res);
+  });
+  admin.get('/api/apps', (_req, res) => { res.json({ apps: deploy.list(res.locals.actor) }); });
+  admin.post('/api/apps/import', async (req, res) => {
+    if (!req.is('multipart/form-data')) throw httpError(415, 'Choose an HTML file, ZIP, or ready-to-host folder.');
+    res.status(201).json(await deploy.stage(req, res.locals.actor));
+  });
+  admin.post('/api/apps', async (req, res) => {
+    res.status(201).json(await deploy.publish(res.locals.actor, parsed(createInput, req.body)));
+  });
+  admin.get('/api/apps/:slug', (req, res) => { res.json(deploy.get(res.locals.actor, req.params.slug)); });
+  admin.post('/api/apps/:slug/update', async (req, res) => {
+    res.json(await deploy.publish(res.locals.actor, { ...parsed(updateInput, req.body), replaceSlug: req.params.slug }));
+  });
+  admin.post('/api/apps/:slug/state', (req, res) => {
+    const { enabled } = parsed(z.object({ enabled: z.boolean() }), req.body);
+    res.json(deploy.setState(res.locals.actor, req.params.slug, enabled));
+  });
+  admin.post('/api/apps/:slug/rollback', (req, res) => { res.json(deploy.rollback(res.locals.actor, req.params.slug)); });
+  admin.delete('/api/apps/:slug', (req, res) => {
+    deploy.remove(res.locals.actor, req.params.slug);
+    res.sendStatus(204);
+  });
+  admin.use('/api', (_req, res) => { res.status(404).json({ error: 'This WebCat operation was not found.' }); });
+  admin.get('/logo.png', (_req, res) => { res.sendFile(join(root, 'WebCat Globe Orbit Logo.png')); });
+  admin.use(express.static(publicDir, { dotfiles: 'deny', index: 'index.html' }));
+  admin.use(handleError);
+
+  const apps = express();
+  apps.disable('x-powered-by');
+  apps.use(deploy.apps);
+  apps.use(handleError);
+
+  const mcp = express();
+  secureHeaders(mcp);
+  mcp.use(exactHost(mcpUrl.host));
+  mcp.use(oauth.router);
+  mcp.use(createMcp(db, { url: mcpUrl, accounts, deploy, oauth }));
+  mcp.use(handleError);
+
+  const servers = [createServer({ requestTimeout: 60 * 60 * 1000 }, admin), createServer(apps), createServer(mcp)];
+  for (const [index, listenPort] of [adminPort, appsPort, mcpPort].entries()) {
+    servers[index].listen(listenPort, bind, () => console.log(`WebCat listening on ${bind}:${listenPort}`));
+  }
+  let closed: Promise<void> | undefined;
+  async function close() {
+    deploy.close();
+    const timer = setTimeout(() => servers.forEach(server => server.closeAllConnections()), 3000);
+    timer.unref();
+    try {
+      await Promise.all(servers.map(server => new Promise<void>(done => server.close(() => done()))));
+    } finally {
+      clearTimeout(timer);
+      db.close();
+    }
+  }
+  return { close: () => closed ??= close() };
+}
+
+let running = startWebcat(storage.current());
+
+async function reloadInstance(previous: string | null, next: string) {
+  if (stopping) return;
+  try {
+    await running.close();
+    if (!stopping) running = startWebcat(next);
+  } catch (error) {
+    console.error('WebCat could not start the restored instance.', error);
+    storage.activate(previous);
+    if (!stopping) running = startWebcat(previous);
+  } finally {
+    restoring = false;
+  }
+}
+
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  const timer = setTimeout(() => process.exit(1), 10_000);
+  timer.unref();
+  void running.close().finally(() => clearTimeout(timer));
+}
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
