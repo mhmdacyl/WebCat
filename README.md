@@ -45,6 +45,20 @@ Apply the configuration and open the LAN URL from your browser.
 
 Point the two public DNS routes at your existing HTTPS reverse proxy. Use a browser-trusted certificate for `<MCP_HOST>` and a wildcard certificate for `*.pwa-apps.<APPS_DOMAIN>`. Configure private DNS and a trusted certificate for the dashboard. Limit the dashboard route to LAN or VPN users at the proxy and keep the upstream ports off the internet. Preserve the incoming `Host` header, forward the `Authorization` header, and allow request bodies of at least `110m` on the dashboard and MCP routes. For NGINX, set `proxy_set_header Host $host;` and `client_max_body_size 110m;` on those routes. Route the entire MCP hostname so OAuth discovery and temporary uploads work. For another domain, change `WEBCAT_ADMIN_URL`, `WEBCAT_APPS_DOMAIN`, and `WEBCAT_MCP_URL` together with the DNS, certs, and proxy routes.
 
+#### Optional short app links
+
+Set `WEBCAT_SHARE_URL=<DASHBOARD_ADDRESS>`, or **App share URL** in Unraid Advanced View. Use the exact HTTPS origin from `WEBCAT_ADMIN_URL` with no path. A published app can then open or share a link such as `<APP_SHARE_ADDRESS>`. WebCat returns a `302` redirect to the app's own HTTPS hostname, where the browser installs the PWA and stores its data.
+
+Dashboard sign-in still uses the dashboard URL or the configured LAN dashboard URL. If your proxy restricts the entire HTTPS dashboard hostname to the LAN or VPN, the short links share that restriction. For public short links, allow only the published app paths through the proxy and keep the dashboard and its API restricted. Public app hostnames continue to serve apps directly.
+
+#### Optional first-level hosts on Cloudflare
+
+To use Cloudflare Universal SSL for app hostnames, set `WEBCAT_APPS_DOMAIN=<APPS_DOMAIN>` and `WEBCAT_APP_HOST_PREFIX=webcat-`. In Unraid, set **Hosted apps domain** and **App hostname prefix**. This gives each app a first-level hostname such as `<HOSTED_APP_HOST>`. Short app links work with either hostname layout. Cloudflare Universal SSL coverage
+
+Route the proxied `*.<APPS_DOMAIN>` DNS wildcard to your ingress and send app hosts to port `8788` with their original `Host` header. An apex wildcard also matches otherwise undefined subdomains. Exact DNS records take precedence. In Cloudflare Tunnel, put the app wildcard after existing exact-host routes and before the final catch-all. Leave the dashboard and MCP routes on their own ports. Cloudflare wildcard DNS · Tunnel ingress ordering
+
+Changing the app domain or prefix changes the browser origin for existing apps. Browser data and installed PWAs stay associated with their original host.
+
 ### First-time setup
 
 The setup key unlocks first-time setup. Keep it private. Once the Owner account exists, you sign in with the username and password for that account.

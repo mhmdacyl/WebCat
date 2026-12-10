@@ -90,7 +90,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
       ...process.env, WEBCAT_BIND_ADDRESS: '127.0.0.1', WEBCAT_DATA_DIR: dataDir,
       WEBCAT_ADMIN_PORT: String(adminPort), WEBCAT_APPS_PORT: String(appsPort), WEBCAT_MCP_PORT: String(mcpPort),
       WEBCAT_ADMIN_URL: admin, WEBCAT_ADMIN_LAN_URL: '', WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_MCP_LAN_URL: '',
-      WEBCAT_APPS_DOMAIN: 'apps.localhost',
+      WEBCAT_APPS_DOMAIN: 'apps.localhost', WEBCAT_APP_HOST_PREFIX: '', WEBCAT_SHARE_URL: '',
       WEBCAT_SETUP_KEY: setupKey, WEBCAT_OAUTH_CLIENT_SECRET: oauthSecret, WEBCAT_OAUTH_REDIRECT_URI: callback,
     } });
     for (const stream of [service.stdout, service.stderr]) stream.on('data', chunk => { logs += chunk.toString(); });
@@ -259,7 +259,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
 
 test('the optional LAN dashboard and MCP endpoint use their own hosts and authentication', { timeout: 15_000 }, async t => {
   const [adminPort, appsPort, mcpPort] = await Promise.all([freePort(), freePort(), freePort()]);
-  const primary = new URL('https://webcat.example.test');
+  const primary = new URL('https://pwa.example.test');
   const lan = new URL('http://192.168.50.10:8787');
   const primaryMcp = new URL('https://mcp.webcat.example.test/mcp');
   const lanMcp = new URL('http://192.168.50.10:8789/mcp');
@@ -272,7 +272,7 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     WEBCAT_SETUP_KEY: setupKey, WEBCAT_SETUP_KEY_FILE: '', WEBCAT_ADMIN_URL: primary.origin,
     WEBCAT_ADMIN_LAN_URL: lan.origin, WEBCAT_MCP_URL: primaryMcp.href, WEBCAT_MCP_LAN_URL: lanMcp.href,
     WEBCAT_OAUTH_CLIENT_SECRET: randomBytes(24).toString('hex'), WEBCAT_OAUTH_CLIENT_SECRET_FILE: '',
-    WEBCAT_APPS_DOMAIN: 'apps.localhost',
+    WEBCAT_APPS_DOMAIN: 'example.test', WEBCAT_APP_HOST_PREFIX: 'webcat-', WEBCAT_SHARE_URL: primary.origin,
   } });
   const exited = once(service, 'exit');
   let logs = '';
@@ -348,10 +348,10 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
   assert.equal(tokenResponse.status, 201, tokenResponse.text);
   const { token } = JSON.parse(tokenResponse.text);
 
-  function mcpTool(endpoint, headers = {}) {
+  function mcpTool(endpoint, headers = {}, name = 'prepare_upload', args = {}) {
     return requestAtPort(mcpPort, endpoint.hostname, endpoint.pathname, {
       Host: endpoint.host, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', ...headers,
-    }, 'POST', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'prepare_upload' } }));
+    }, 'POST', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }));
   }
 
   const unauthorized = await mcpTool(lanMcp);
@@ -377,6 +377,45 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     const upload = await requestAtPort(mcpPort, endpoint.hostname, new URL(uploadUrl).pathname, { Host: endpoint.host });
     assert.equal(upload.status, 200, upload.text);
   }
+
+  await t.test('a public share link redirects to the isolated prefixed app host', async () => {
+    const slug = 'shared-app';
+    const alias = `/${slug}`;
+    const publicLink = new URL(alias, primary).href;
+    const appUrl = new URL(`https://webcat-${slug}.example.test/`);
+    const publicRequest = (path, method) => requestAtPort(adminPort, primary.hostname, path, { Host: primary.host }, method);
+    const deployed = await mcpTool(primaryMcp, bearer, 'deploy_app', {
+      name: 'Share link fixture', slug, html: '<h1>Share link fixture</h1>',
+    });
+    assert.equal(deployed.status, 200, deployed.text);
+    const published = JSON.parse(deployed.text).result;
+    assert.ok(!published.isError, deployed.text);
+    assert.equal(published.structuredContent.result.url, publicLink);
+
+    const listed = await dashboard(lan, '/api/apps', { headers: lanHeaders });
+    assert.equal(JSON.parse(listed.text).apps.find(app => app.slug === slug).url, publicLink);
+    for (const method of ['GET', 'HEAD']) {
+      const link = await publicRequest(alias, method);
+      assert.equal(link.status, 302, link.text);
+      assert.equal(link.headers.location, appUrl.href);
+      assert.equal(link.headers['cache-control'], 'no-store');
+    }
+    assert.equal((await dashboard(lan, alias)).status, 404);
+    assert.equal((await publicRequest('/missing-app')).status, 404);
+    assert.notEqual((await publicRequest(alias, 'POST')).status, 302);
+
+    const asset = await requestAtPort(appsPort, appUrl.hostname, '/index.html', { Host: appUrl.host });
+    assert.equal(asset.status, 200, asset.text);
+    assert.match(asset.text, /Share link fixture/);
+    assert.equal((await requestAtPort(appsPort, 'shared-app.example.test', '/', { Host: 'shared-app.example.test' })).status, 404);
+
+    const disabled = await dashboard(primary, `/api/apps/${slug}/state`, {
+      headers: primaryHeaders, body: { enabled: false },
+    });
+    assert.equal(disabled.status, 200, disabled.text);
+    assert.equal((await publicRequest(alias)).status, 404);
+    assert.equal((await requestAtPort(appsPort, appUrl.hostname, '/', { Host: appUrl.host })).status, 404);
+  });
 });
 
 test('the optional LAN endpoints reject public IPs and unexpected paths at startup', async () => {

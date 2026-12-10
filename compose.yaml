@@ -10,7 +10,9 @@ services:
     environment:
       WEBCAT_ADMIN_URL: ${WEBCAT_ADMIN_URL:-https://pwa.example.test}
       WEBCAT_ADMIN_LAN_URL: ${WEBCAT_ADMIN_LAN_URL:-}
+      WEBCAT_SHARE_URL: ${WEBCAT_SHARE_URL:-}
       WEBCAT_APPS_DOMAIN: ${WEBCAT_APPS_DOMAIN:-pwa-apps.example.test}
+      WEBCAT_APP_HOST_PREFIX: ${WEBCAT_APP_HOST_PREFIX:-}
       WEBCAT_MCP_URL: ${WEBCAT_MCP_URL:-https://pwa-mcp.example.test/mcp}
       WEBCAT_MCP_LAN_URL: ${WEBCAT_MCP_LAN_URL:-}
       WEBCAT_SETUP_KEY: ${WEBCAT_SETUP_KEY:-}
