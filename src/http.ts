@@ -1,4 +1,4 @@
-import type { ErrorRequestHandler, RequestHandler } from 'express';
+import type { ErrorRequestHandler, Request, RequestHandler } from 'express';
 
 export function httpError(status: number, message: string) {
   return Object.assign(new Error(message), { status });
@@ -12,9 +12,10 @@ export const handleError: ErrorRequestHandler = (error, _req, res, next) => {
   res.status(status).json({ error: status === 500 ? 'WebCat could not complete the request.' : error.message });
 };
 
-export function exactHost(expected: string): RequestHandler {
+export function exactHost(...expected: string[]): RequestHandler {
+  const hosts = new Set(expected.map(host => host.toLowerCase()));
   return (req, res, next) => {
-    if (req.headers.host?.toLowerCase() !== expected.toLowerCase()) {
+    if (!hosts.has(req.headers.host?.toLowerCase() ?? '')) {
       res.status(404).end();
       return;
     }
@@ -22,10 +23,11 @@ export function exactHost(expected: string): RequestHandler {
   };
 }
 
-export function browserOnly(origin: string): RequestHandler {
+export function browserOnly(origin: string | ((request: Request) => string | undefined)): RequestHandler {
   return (req, res, next) => {
+    const expected = typeof origin === 'string' ? origin : origin(req);
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) ||
-        (req.get('Origin') === origin && req.get('X-WebCat-Request') === '1')) {
+        (expected && req.get('Origin') === expected && req.get('X-WebCat-Request') === '1')) {
       next();
       return;
     }

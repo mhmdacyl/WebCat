@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { isIPv4 } from 'node:net';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -40,6 +41,18 @@ function endpoint(value: string, path: string, name: string) {
   return url;
 }
 
+function lanEndpoint(value: string | undefined) {
+  if (!value) return undefined;
+  const address = /^http:\/\/(\d{1,3}(?:\.\d{1,3}){3})(?::[1-9]\d{0,4})?\/?$/.exec(value)?.[1];
+  if (address && isIPv4(address) && URL.canParse(value)) {
+    const [first, second] = address.split('.').map(Number);
+    if (first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)) {
+      return new URL(value);
+    }
+  }
+  throw new Error('Set WEBCAT_ADMIN_LAN_URL to an HTTP origin with a private IPv4 address.');
+}
+
 function secureHeaders(app: express.Express) {
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
@@ -63,6 +76,12 @@ const adminPort = port(configuration.WEBCAT_ADMIN_PORT, 8787);
 const appsPort = port(configuration.WEBCAT_APPS_PORT, 8788);
 const mcpPort = port(configuration.WEBCAT_MCP_PORT, 8789);
 const adminUrl = endpoint(configuration.WEBCAT_ADMIN_URL || `http://localhost:${adminPort}`, '/', 'WEBCAT_ADMIN_URL');
+const adminLanUrl = lanEndpoint(configuration.WEBCAT_ADMIN_LAN_URL);
+const adminOrigins = new Map([[adminUrl.host, adminUrl.origin]]);
+if (adminLanUrl) {
+  if (adminOrigins.has(adminLanUrl.host)) throw new Error('Use distinct hostnames or ports for the two WebCat dashboard URLs.');
+  adminOrigins.set(adminLanUrl.host, adminLanUrl.origin);
+}
 const mcpUrl = endpoint(configuration.WEBCAT_MCP_URL || `http://localhost:${mcpPort}/mcp`, '/mcp', 'WEBCAT_MCP_URL');
 const appsDomain = (configuration.WEBCAT_APPS_DOMAIN || 'apps.localhost').toLowerCase();
 const localApps = appsDomain.endsWith('.localhost');
@@ -94,7 +113,9 @@ function startWebcat(instance: string | null) {
   const dataDir = storage.activeDirectory(instance);
   const db = new DatabaseSync(join(dataDir, 'webcat.sqlite'));
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  const accounts = createAccounts(db, { adminOrigin: adminUrl.origin, secureCookies: adminUrl.protocol === 'https:', setupKey });
+  const accounts = createAccounts(db, {
+    adminOrigin: adminUrl.origin, lanOrigin: adminLanUrl?.origin, secureCookies: adminUrl.protocol === 'https:', setupKey,
+  });
   if (!accounts.hasOwner() && setupKey.length < 24) throw new Error('Set a WEBCAT_SETUP_KEY of at least 24 characters for first-Owner setup.');
   const deploy = createDeployments(db, {
     dataDir, appsDomain, appScheme: localApps ? 'http' : 'https', appPort: localApps ? appsPort : undefined,
@@ -106,8 +127,8 @@ function startWebcat(instance: string | null) {
   const admin = express();
   secureHeaders(admin);
   admin.get('/healthz', (_req, res) => { res.type('text').send('ok'); });
-  admin.use(exactHost(adminUrl.host));
-  admin.use('/api', noStore, browserOnly(adminUrl.origin), express.json({ limit: '32kb' }));
+  admin.use(exactHost(...adminOrigins.keys()));
+  admin.use('/api', noStore, browserOnly(req => adminOrigins.get(req.get('Host')?.toLowerCase() ?? '')), express.json({ limit: '32kb' }));
   admin.post('/api/backup/restore', async (req, res) => {
     const initial = !accounts.hasOwner();
     const actor = accounts.getSession(req);
