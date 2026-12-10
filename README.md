@@ -47,7 +47,7 @@ Point the two public DNS routes at your existing HTTPS reverse proxy. Use a brow
 
 #### Optional short app links
 
-Set `WEBCAT_SHARE_URL=<DASHBOARD_ADDRESS>`, or **App share URL** in Unraid Advanced View. Use the exact HTTPS origin from `WEBCAT_ADMIN_URL` with no path. A published app can then open or share a link such as `<APP_SHARE_ADDRESS>`. WebCat returns a `302` redirect to the app's own HTTPS hostname, where the browser installs the PWA and stores its data.
+Set `WEBCAT_SHARE_URL=<DASHBOARD_ADDRESS>`, or **App share URL** in Unraid Advanced View. Use the exact HTTPS origin from `WEBCAT_ADMIN_URL` with no path. Select **Copy link** next to a published app to share its address, such as `<APP_SHARE_ADDRESS>`. The short link stays in the address bar while the app runs in a frame on its own HTTPS origin. Select **Open full app** to install the PWA or use features that require a top-level window. If `WEBCAT_SHARE_URL` is unset, app links open the isolated HTTPS hostname directly.
 
 Dashboard sign-in still uses the dashboard URL or the configured LAN dashboard URL. If your proxy restricts the entire HTTPS dashboard hostname to the LAN or VPN, the short links share that restriction. For public short links, allow only the published app paths through the proxy and keep the dashboard and its API restricted. Public app hostnames continue to serve apps directly.
 

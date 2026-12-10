@@ -341,6 +341,10 @@ function appRow(app) {
   if (open) controls.append(open);
   else if (app.owned) controls.append(appAction('Manage', app, manageApp));
   else if (app.canRemove) controls.append(appAction('Remove', app, removeApp, 'danger'));
+  const copyLink = action('Copy link', () => void copyAppLink(open?.href), 'copy-app-link');
+  copyLink.setAttribute('aria-label', `Copy link for ${app.name}`);
+  copyLink.disabled = !open;
+  controls.append(copyLink);
   const revision = element('span', undefined, 'app-revision');
   revision.append(element('span', 'Revision ', 'sr-only'), String(app.revision));
   row.append(identity, appStatus(app), revision, controls);
@@ -613,18 +617,50 @@ function clearSecrets() {
   }
 }
 
-async function copy(node, label) {
+async function writeClipboard(text) {
   try {
-    await navigator.clipboard.writeText(node.textContent);
-    notify(`Copied ${label}.`);
+    await navigator.clipboard.writeText(text);
+    return true;
   } catch {
-    const selection = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    notify(`Selected ${label}. Copy the text to your clipboard.`);
+    // LAN HTTP may lack the Clipboard API. Select a temporary field for the browser's copy command.
   }
+  const active = document.activeElement;
+  const buffer = Object.assign(element('textarea', undefined, 'clipboard-buffer'), { value: text, readOnly: true, tabIndex: -1 });
+  document.body.append(buffer);
+  try {
+    buffer.focus({ preventScroll: true });
+    buffer.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    buffer.remove();
+    active?.focus({ preventScroll: true });
+  }
+}
+
+async function copyAppLink(url) {
+  if (!url) return;
+  if (await writeClipboard(url)) {
+    notify('App link copied.');
+    return;
+  }
+  const link = input('text', { value: url, readOnly: true });
+  openDialog('Copy app link', [field('Select and copy this link', link)]);
+  link.select();
+}
+
+async function copy(node, label) {
+  if (await writeClipboard(node.textContent)) {
+    notify(`Copied ${label}.`);
+    return;
+  }
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  notify(`Selected ${label}. Copy the text to your clipboard.`);
 }
 
 function showSecret(node, title, note, value) {

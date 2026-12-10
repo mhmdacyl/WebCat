@@ -12,6 +12,7 @@ import { createAccounts } from './accounts.js';
 import { createBackups } from './backup.js';
 import { createDeployments } from './deployments.js';
 import { browserOnly, exactHost, handleError, httpError, noStore } from './http.js';
+import { appView } from './launch.js';
 import { createMcp } from './mcp.js';
 import { createOAuth } from './oauth.js';
 import { createStorage } from './storage.js';
@@ -139,9 +140,15 @@ function startWebcat(instance: string | null) {
   if (shareUrl) {
     admin.get('/:slug', (req, res, next) => {
       if (req.headers.host?.toLowerCase() !== shareUrl.host) return next();
-      const appUrl = deploy.publicAppUrl(req.params.slug);
-      if (!appUrl) return next();
-      res.set('Cache-Control', 'no-store').redirect(302, appUrl);
+      const app = deploy.publicApp(req.params.slug);
+      if (!app) return next();
+      const url = new URL(app.url);
+      const search = req.originalUrl.indexOf('?');
+      if (search !== -1) url.search = req.originalUrl.slice(search);
+      res.set({
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': `default-src 'none'; style-src 'self'; frame-src ${url.origin}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`,
+      }).type('html').send(appView(app.name, url));
     });
   }
   admin.get('/healthz', (_req, res) => { res.type('text').send('ok'); });

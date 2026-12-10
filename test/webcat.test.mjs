@@ -13,6 +13,7 @@ import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { parse } from 'parse5';
 
 async function freePort() {
   const server = createServer();
@@ -378,11 +379,13 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     assert.equal(upload.status, 200, upload.text);
   }
 
-  await t.test('a public share link redirects to the isolated prefixed app host', async () => {
+  await t.test('a public share link launches the isolated app without redirecting', async () => {
     const slug = 'shared-app';
     const alias = `/${slug}`;
     const publicLink = new URL(alias, primary).href;
     const appUrl = new URL(`https://webcat-${slug}.example.test/`);
+    const query = '?view=items&source=share%20link';
+    const target = new URL(query, appUrl).href;
     const publicRequest = (path, method) => requestAtPort(adminPort, primary.hostname, path, { Host: primary.host }, method);
     const deployed = await mcpTool(primaryMcp, bearer, 'deploy_app', {
       name: 'Share link fixture', slug, html: '<h1>Share link fixture</h1>',
@@ -394,15 +397,34 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
 
     const listed = await dashboard(lan, '/api/apps', { headers: lanHeaders });
     assert.equal(JSON.parse(listed.text).apps.find(app => app.slug === slug).url, publicLink);
-    for (const method of ['GET', 'HEAD']) {
-      const link = await publicRequest(alias, method);
-      assert.equal(link.status, 302, link.text);
-      assert.equal(link.headers.location, appUrl.href);
-      assert.equal(link.headers['cache-control'], 'no-store');
-    }
+    const launcher = await publicRequest(`${alias}${query}`, 'GET');
+    assert.equal(launcher.status, 200, launcher.text);
+    assert.equal(launcher.headers.location, undefined);
+    assert.equal(launcher.headers['cache-control'], 'no-store');
+    assert.match(launcher.headers['content-type'], /^text\/html\b/);
+    const directives = launcher.headers['content-security-policy'].split(';').map(directive => directive.trim());
+    assert.ok(directives.includes(`frame-src ${appUrl.origin}`));
+    const nodes = [parse(launcher.text)];
+    for (const node of nodes) nodes.push(...(node.childNodes ?? []));
+    const iframe = nodes.find(node => node.tagName === 'iframe');
+    assert.ok(iframe, launcher.text);
+    const frameAttributes = new Map(iframe.attrs.map(({ name, value }) => [name, value]));
+    assert.equal(frameAttributes.get('src'), target);
+    assert.ok(frameAttributes.has('sandbox'));
+    const sandbox = frameAttributes.get('sandbox').split(/\s+/);
+    assert.ok(sandbox.includes('allow-scripts'));
+    assert.ok(sandbox.includes('allow-same-origin'));
+    assert.ok(!sandbox.some(flag => flag.startsWith('allow-top-navigation')));
+    const launchLink = nodes.find(node => node.tagName === 'a' && node.childNodes.some(child => child.value?.includes('Open full app')));
+    assert.equal(launchLink?.attrs.find(attribute => attribute.name === 'href')?.value, target);
+    const head = await publicRequest(`${alias}${query}`, 'HEAD');
+    assert.equal(head.status, 200);
+    assert.equal(head.headers.location, undefined);
+    assert.equal(head.headers['content-security-policy'], launcher.headers['content-security-policy']);
+    assert.equal(head.text, '');
     assert.equal((await dashboard(lan, alias)).status, 404);
     assert.equal((await publicRequest('/missing-app')).status, 404);
-    assert.notEqual((await publicRequest(alias, 'POST')).status, 302);
+    assert.equal((await publicRequest(alias, 'POST')).status, 404);
 
     const asset = await requestAtPort(appsPort, appUrl.hostname, '/index.html', { Host: appUrl.host });
     assert.equal(asset.status, 200, asset.text);
