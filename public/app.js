@@ -3,17 +3,24 @@ const dialog = byId('dialog');
 const views = [...document.querySelectorAll('.view')];
 const navigation = [...document.querySelectorAll('[data-view]')];
 const filters = [...document.querySelectorAll('[data-filter]')];
+const inspectorLayout = window.matchMedia('(min-width: 1120px)');
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const activityTimeFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 const numberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const activityLevels = { info: 'Info', warning: 'Warning', error: 'Error' };
+const activitySources = { server: 'Server', dashboard: 'Dashboard', apps: 'Apps', mcp: 'MCP' };
 
 let user = null;
 let apps = [];
 let filter = 'all';
 let activeView = 'apps';
+let selectedAppSlug = null;
 let gateStep = 'loading';
 let dialogTask;
 let dialogBusy = false;
 let toastTimer;
+let activityRequest;
+let activitySearchTimer;
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -37,6 +44,55 @@ function field(label, control) {
 
 function input(type, properties) {
   return Object.assign(element('input'), { type, ...properties });
+}
+
+function setPasswordVisibility(wrapper, visible) {
+  const password = wrapper.querySelector('input');
+  const toggle = wrapper.querySelector('button');
+  const retainCaret = document.activeElement === password;
+  const { selectionStart, selectionEnd, selectionDirection } = password;
+  password.type = visible ? 'text' : 'password';
+  if (retainCaret) password.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  const name = `${visible ? 'Hide' : 'Show'} ${wrapper.querySelector('label').textContent.trim().toLowerCase()}`;
+  toggle.setAttribute('aria-label', name);
+  toggle.title = name;
+  toggle.dataset.revealed = String(visible);
+}
+
+function passwordField(label) {
+  const password = label.querySelector('input');
+  password.spellcheck = false;
+  password.autocapitalize = 'none';
+  password.setAttribute('autocorrect', 'off');
+
+  const wrapper = element('div', undefined, 'password-field');
+  if (label.id) {
+    wrapper.id = label.id;
+    label.removeAttribute('id');
+  }
+  wrapper.hidden = label.hidden;
+  label.hidden = false;
+  label.replaceWith(wrapper);
+
+  const eye = element('span', undefined, 'password-eye');
+  eye.setAttribute('aria-hidden', 'true');
+  eye.append(element('span'));
+  const toggle = element('button', undefined, 'password-toggle');
+  toggle.type = 'button';
+  toggle.append(eye);
+  toggle.addEventListener('pointerdown', (event) => {
+    if (document.activeElement === password) event.preventDefault();
+  });
+  toggle.addEventListener('click', () => setPasswordVisibility(wrapper, password.type === 'password'));
+  wrapper.append(label, toggle);
+  setPasswordVisibility(wrapper, false);
+  return wrapper;
+}
+
+function maskPasswordFields(container) {
+  for (const password of container.querySelectorAll('.password-field input[type=text]')) {
+    setPasswordVisibility(password.closest('.password-field'), false);
+  }
 }
 
 function feedback(node, message = '', kind = '') {
@@ -100,11 +156,15 @@ function showGate(setup, message = '', step = setup ? 'welcome' : 'signin') {
   dialogTask = undefined;
   byId('dialog-fields').replaceChildren();
   byId('app-list').replaceChildren();
+  renderAppInspector(null);
+  byId('app-catalog').hidden = true;
   byId('app-toolbar').hidden = true;
   byId('app-empty').hidden = true;
   byId('connection-content').hidden = true;
   byId('token-list').replaceChildren();
   byId('user-list').replaceChildren();
+  clearActivity();
+  byId('activity-filters').reset();
   byId('password-form').reset();
   byId('token-form').reset();
   byId('workspace').hidden = true;
@@ -153,15 +213,14 @@ function showWorkspace(actor) {
   user = actor;
   apps = [];
   filter = 'all';
+  selectedAppSlug = null;
   byId('app-search').value = '';
   byId('gate').hidden = true;
   byId('workspace').hidden = false;
   byId('toast').hidden = true;
-  byId('identity-name').textContent = user.username;
-  byId('avatar').textContent = initials(user.username);
-  byId('identity-role').textContent = user.role === 'owner' ? 'Owner' : 'Member';
-  byId('account-name').textContent = user.username;
+  byId('account-name').textContent = `${user.username} · ${user.role === 'owner' ? 'Owner' : 'Member'}`;
   byId('user-nav').hidden = user.role !== 'owner';
+  byId('activity-nav').hidden = user.role !== 'owner';
   byId('backup-nav').hidden = user.role !== 'owner';
   byId('password-form').reset();
   feedback(byId('password-status'));
@@ -182,9 +241,12 @@ async function loadSession() {
 }
 
 function navigate(target) {
-  if ((target === 'users' || target === 'backup') && user.role !== 'owner') return;
+  if (['users', 'activity', 'backup'].includes(target) && user?.role !== 'owner') return;
   if (target !== 'connections') clearSecrets();
+  if (activeView === 'account' && target !== 'account') maskPasswordFields(byId('password-form'));
+  if (activeView === 'activity' && target !== 'activity') clearActivity();
   activeView = target;
+  byId('app-tools').hidden = target !== 'apps';
   views.forEach((section) => { section.hidden = section.id !== `view-${target}`; });
   navigation.forEach((button) => {
     if (button.dataset.view === target) button.setAttribute('aria-current', 'page');
@@ -193,6 +255,7 @@ function navigate(target) {
   if (target === 'apps') void loadApps();
   if (target === 'connections') void loadConnections();
   if (target === 'users') void loadUsers();
+  if (target === 'activity') void loadActivity();
 }
 
 function formatSize(bytes) {
@@ -216,44 +279,139 @@ function publicUrl(value) {
   }
 }
 
-function appCard(app) {
-  const card = element('article', undefined, 'app-card');
-  const top = element('div', undefined, 'card-top');
-  const symbol = element('span', initials(app.name), 'app-symbol');
+function appSymbol(app) {
+  const symbol = element('span', undefined, 'app-symbol');
   symbol.setAttribute('aria-hidden', 'true');
   symbol.dataset.color = (app.slug.codePointAt(0) || 0) % 5;
-  const status = element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
-  top.append(symbol, status);
-  const owner = element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner');
-  const meta = element('div', undefined, 'app-info');
-  meta.append(element('span', `Revision ${app.revision}`));
-  if (formatSize(app.size)) meta.append(element('span', formatSize(app.size)));
-  if (calendarDate(app.updatedAt)) meta.append(element('span', calendarDate(app.updatedAt)));
-  card.append(top, element('h2', app.name), owner, meta);
+  const fallback = element('span', initials(app.name));
+  const image = element('img', undefined, 'app-icon-image');
+  image.alt = '';
+  image.loading = 'lazy';
+  image.decoding = 'async';
+  image.addEventListener('load', () => {
+    symbol.classList.add('has-icon');
+    fallback.hidden = true;
+  }, { once: true });
+  image.addEventListener('error', () => image.remove(), { once: true });
+  image.src = `/api/apps/${encodeURIComponent(app.slug)}/icon?revision=${encodeURIComponent(app.revision)}`;
+  symbol.append(fallback, image);
+  return symbol;
+}
 
+function appStatus(app) {
+  return element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
+}
+
+function openAppLink(app) {
   const url = app.enabled ? publicUrl(app.url) : null;
-  if (app.owned || url || app.canRemove) {
-    const controls = element('div', undefined, 'app-actions');
-    if (url) {
-      const open = element('a', 'Open app', 'button primary');
-      Object.assign(open, { href: url, rel: 'noopener noreferrer', target: '_blank' });
-      open.setAttribute('aria-label', `Open ${app.name} in a new tab`);
-      controls.append(open);
-    }
-    if (app.owned) {
-      const update = action('Update', () => selectPackage(app));
-      update.setAttribute('aria-label', `Update ${app.name}`);
-      const manage = action('Manage', () => manageApp(app));
-      manage.setAttribute('aria-label', `Manage ${app.name}`);
-      controls.append(update, manage);
-    } else if (app.canRemove) {
-      const remove = action('Remove app', () => removeApp(app), 'danger');
-      remove.setAttribute('aria-label', `Remove ${app.name}`);
-      controls.append(remove);
-    }
-    card.append(controls);
+  if (!url) return null;
+  const link = element('a', 'Open', 'button launch-app');
+  Object.assign(link, { href: url, rel: 'noopener noreferrer', target: '_blank' });
+  link.setAttribute('aria-label', `Open ${app.name} in a new tab`);
+  return link;
+}
+
+function appAction(verb, app, callback, className) {
+  const button = action(verb, () => callback(app), className);
+  button.setAttribute('aria-label', `${verb} ${app.name}`);
+  return button;
+}
+
+function appDetails(app, includeOpen = false) {
+  const facts = element('dl', undefined, 'app-facts');
+  const updated = calendarDate(app.updatedAt);
+  const fields = [
+    ['Status', appStatus(app)],
+    ['Revision', element('span', String(app.revision))],
+    ['Owner', element('span', app.owned ? 'You' : app.owner)],
+  ];
+  if (updated) {
+    const date = element('time', updated);
+    date.dateTime = app.updatedAt;
+    fields.push(['Updated', date]);
   }
-  return card;
+  const size = formatSize(app.size);
+  if (size) fields.push(['Size', element('span', size)]);
+  for (const [label, value] of fields) {
+    const fact = element('div');
+    const definition = element('dd');
+    definition.append(value);
+    fact.append(element('dt', label), definition);
+    facts.append(fact);
+  }
+
+  const controls = element('div', undefined, 'inspector-actions');
+  const open = includeOpen ? openAppLink(app) : null;
+  if (open) controls.append(open);
+  if (app.owned) {
+    controls.append(appAction('Update', app, selectPackage), appAction('Manage', app, manageApp));
+  } else if (app.canRemove) {
+    controls.append(appAction('Remove', app, removeApp, 'danger'));
+  }
+  return controls.childElementCount ? [facts, controls] : [facts];
+}
+
+function syncAppSelection() {
+  for (const row of byId('app-list').children) {
+    const selected = row.dataset.slug === selectedAppSlug;
+    row.dataset.selected = String(selected);
+    const button = row.querySelector('.app-select');
+    if (inspectorLayout.matches) {
+      button.setAttribute('aria-pressed', String(selected));
+      button.setAttribute('aria-controls', 'app-inspector');
+      button.removeAttribute('aria-haspopup');
+    } else {
+      button.removeAttribute('aria-pressed');
+      button.removeAttribute('aria-controls');
+      button.setAttribute('aria-haspopup', 'dialog');
+    }
+  }
+}
+
+function renderAppInspector(app) {
+  selectedAppSlug = app?.slug ?? null;
+  syncAppSelection();
+  const inspector = byId('app-inspector');
+  inspector.hidden = !app;
+  if (!app) {
+    inspector.replaceChildren();
+    return;
+  }
+  const heading = element('header', undefined, 'inspector-heading');
+  heading.append(appSymbol(app), element('h2', app.name));
+  inspector.replaceChildren(heading, ...appDetails(app));
+}
+
+function selectApp(app) {
+  renderAppInspector(app);
+  if (!inspectorLayout.matches) openDialog(app.name, appDetails(app, true));
+}
+
+function appRow(app) {
+  const row = element('li', undefined, 'app-row');
+  row.dataset.slug = app.slug;
+  const identity = element('div', undefined, 'app-identity');
+  const title = element('h2');
+  title.append(action(app.name, () => selectApp(app), 'app-select'));
+  const name = element('div', undefined, 'app-name');
+  name.append(title, element('p', app.owned ? `You · ${app.slug}` : `${app.owner} · ${app.slug}`, 'app-owner'));
+  identity.append(appSymbol(app), name);
+  const controls = element('div', undefined, 'app-actions');
+  const open = openAppLink(app);
+  if (open) controls.append(open);
+  else if (app.owned) controls.append(appAction('Manage', app, manageApp));
+  else if (app.canRemove) controls.append(appAction('Remove', app, removeApp, 'danger'));
+  const copyLink = action('Copy link', () => void copyAppLink(open?.href), 'copy-app-link');
+  copyLink.setAttribute('aria-label', `Copy link for ${app.name}`);
+  copyLink.disabled = !open;
+  controls.append(copyLink);
+  const revision = element('span', undefined, 'app-revision');
+  revision.append(element('span', 'Revision ', 'sr-only'), String(app.revision));
+  row.append(identity, appStatus(app), revision, controls);
+  row.addEventListener('click', (event) => {
+    if (!event.target.closest('a, button')) selectApp(app);
+  });
+  return row;
 }
 
 function renderApps() {
@@ -262,7 +420,9 @@ function renderApps() {
     `${app.name} ${app.slug} ${app.owner}`.toLowerCase().includes(query));
   byId('app-toolbar').hidden = apps.length === 0;
   filters.forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.filter === filter)));
-  byId('app-list').replaceChildren(...visible.map(appCard));
+  byId('app-list').replaceChildren(...visible.map(appRow));
+  renderAppInspector(visible.find((app) => app.slug === selectedAppSlug) ?? visible[0]);
+  byId('app-catalog').hidden = visible.length === 0;
   byId('app-empty').hidden = visible.length > 0;
   byId('empty-deploy').hidden = Boolean(query);
   if (query) {
@@ -447,10 +607,89 @@ async function loadUsers() {
   }
 }
 
+function clearActivity() {
+  clearTimeout(activitySearchTimer);
+  activityRequest?.abort();
+  activityRequest = undefined;
+  const list = byId('activity-list');
+  list.replaceChildren();
+  list.removeAttribute('aria-busy');
+  list.hidden = true;
+  feedback(byId('activity-status'));
+}
+
+function activityEntry(event) {
+  const row = element('li', undefined, 'activity-entry');
+  const heading = element('header', undefined, 'activity-entry-header');
+  const timestamp = new Date(event.timestamp ?? NaN);
+  if (Number.isFinite(timestamp.valueOf())) {
+    const time = element('time', activityTimeFormat.format(timestamp));
+    time.dateTime = timestamp.toISOString();
+    time.title = time.dateTime;
+    heading.append(time);
+  }
+  const level = Object.hasOwn(activityLevels, event.level) ? event.level : 'info';
+  const badge = element('span', activityLevels[level], 'activity-level');
+  badge.dataset.level = level;
+  const source = Object.hasOwn(activitySources, event.source) ? activitySources[event.source] : 'WebCat';
+  heading.append(badge, element('span', source, 'activity-source'));
+
+  const details = element('div', undefined, 'activity-details');
+  const facts = element('dl', undefined, 'activity-facts');
+  const actor = event.actor || (event.source === 'apps' ? 'Anonymous visitor' : event.source === 'server' ? 'System' : 'Anonymous request');
+  const duration = Number.isFinite(event.durationMs) ? `${numberFormat.format(event.durationMs)} ms` : undefined;
+  for (const [label, value] of [['App', event.app], ['Actor', actor], ['IP', event.ip], ['Status', event.status], ['Duration', duration]]) {
+    if (value == null || value === '') continue;
+    const item = element('div');
+    item.append(element('dt', label), element('dd', value));
+    facts.append(item);
+  }
+  details.append(element('strong', event.event, 'activity-event-name'), facts);
+  row.append(heading, details);
+  return row;
+}
+
+async function loadActivity() {
+  clearTimeout(activitySearchTimer);
+  if (user?.role !== 'owner' || activeView !== 'activity') return;
+  activityRequest?.abort();
+  const controller = new AbortController();
+  activityRequest = controller;
+  const filters = values(byId('activity-filters'));
+  const query = new URLSearchParams({ limit: filters.limit });
+  const filtered = ['level', 'source', 'search'].filter(name => filters[name].trim());
+  for (const name of filtered) query.set(name, filters[name].trim());
+
+  const status = byId('activity-status');
+  const list = byId('activity-list');
+  list.hidden = true;
+  list.replaceChildren();
+  list.setAttribute('aria-busy', 'true');
+  feedback(status, 'Loading activity…');
+  try {
+    const { events } = await request(`/activity?${query}`, 'GET', undefined, controller.signal);
+    if (activityRequest !== controller) return;
+    if (!events.length) {
+      feedback(status, filtered.length ? 'No events match these filters.' : 'No activity recorded yet.');
+      return;
+    }
+    list.replaceChildren(...events.map(activityEntry));
+    list.hidden = false;
+    feedback(status, `Showing ${events.length} ${events.length === 1 ? 'event' : 'events'}.`);
+  } catch (error) {
+    if (activityRequest === controller) displayError(status, error);
+  } finally {
+    if (activityRequest === controller) {
+      activityRequest = undefined;
+      list.removeAttribute('aria-busy');
+    }
+  }
+}
+
 function addUser() {
   const username = input('text', { required: true, autoComplete: 'off', minLength: 3, maxLength: 32, autoCapitalize: 'off', spellcheck: false });
-  const password = input('password', { required: true, autoComplete: 'new-password', minLength: 12, maxLength: 128 });
-  openDialog('Add user', [field('Username', username), field('Initial password', password)], 'Add user', async () => {
+  const password = input('password', { required: true, autocomplete: 'new-password', minLength: 12, maxLength: 128 });
+  openDialog('Add user', [field('Username', username), passwordField(field('Initial password', password))], 'Add user', async () => {
     await request('/users', 'POST', { username: username.value, password: password.value });
     notify(`Added ${username.value.trim()}.`);
     void loadUsers();
@@ -517,18 +756,50 @@ function clearSecrets() {
   }
 }
 
-async function copy(node, label) {
+async function writeClipboard(text) {
   try {
-    await navigator.clipboard.writeText(node.textContent);
-    notify(`Copied ${label}.`);
+    await navigator.clipboard.writeText(text);
+    return true;
   } catch {
-    const selection = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(node);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    notify(`Selected ${label}. Copy the text to your clipboard.`);
+    // LAN HTTP may lack the Clipboard API. Select a temporary field for the browser's copy command.
   }
+  const active = document.activeElement;
+  const buffer = Object.assign(element('textarea', undefined, 'clipboard-buffer'), { value: text, readOnly: true, tabIndex: -1 });
+  document.body.append(buffer);
+  try {
+    buffer.focus({ preventScroll: true });
+    buffer.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    buffer.remove();
+    active?.focus({ preventScroll: true });
+  }
+}
+
+async function copyAppLink(url) {
+  if (!url) return;
+  if (await writeClipboard(url)) {
+    notify('App link copied.');
+    return;
+  }
+  const link = input('text', { value: url, readOnly: true });
+  openDialog('Copy app link', [field('Select and copy this link', link)]);
+  link.select();
+}
+
+async function copy(node, label) {
+  if (await writeClipboard(node.textContent)) {
+    notify(`Copied ${label}.`);
+    return;
+  }
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  notify(`Selected ${label}. Copy the text to your clipboard.`);
 }
 
 function showSecret(node, title, note, value) {
@@ -569,9 +840,11 @@ async function loadConnections() {
     byId('oauth-client-id').textContent = config.oauthClientId;
     byId('oauth-client-row').hidden = !config.oauthConfigured;
     byId('pair-chatgpt').hidden = !config.oauthConfigured;
-    byId('oauth-help').textContent = config.oauthConfigured
-      ? 'Set up the MCP endpoint using OAuth, then enter a pairing code on the WebCat authorization screen.'
-      : 'Ask the server administrator to configure ChatGPT OAuth.';
+    byId('oauth-help').textContent = config.mcpUsesLan
+      ? 'Open the HTTPS dashboard to connect ChatGPT.'
+      : config.oauthConfigured
+        ? 'Set up the MCP endpoint using OAuth, then enter a pairing code on the WebCat authorization screen.'
+        : 'Ask the server administrator to configure ChatGPT OAuth.';
     renderTokens(tokens);
     byId('connection-content').hidden = false;
     feedback(status);
@@ -586,9 +859,21 @@ filters.forEach((button) => button.addEventListener('click', () => {
   renderApps();
 }));
 byId('app-search').addEventListener('input', renderApps);
+inspectorLayout.addEventListener('change', syncAppSelection);
 byId('deploy').addEventListener('click', () => selectPackage());
 byId('empty-deploy').addEventListener('click', () => selectPackage());
 byId('add-user').addEventListener('click', addUser);
+byId('activity-filters').addEventListener('submit', (event) => {
+  event.preventDefault();
+  void loadActivity();
+});
+byId('activity-filters').addEventListener('change', (event) => {
+  if (event.target.matches('select')) void loadActivity();
+});
+byId('activity-filters').elements.search.addEventListener('input', () => {
+  clearTimeout(activitySearchTimer);
+  activitySearchTimer = setTimeout(loadActivity, 250);
+});
 byId('start-setup').addEventListener('click', () => showGateStep('setup'));
 byId('start-restore').addEventListener('click', () => showGateStep('restore'));
 byId('back-welcome').addEventListener('click', () => showGateStep('welcome'));
@@ -601,6 +886,15 @@ byId('copy-endpoint').addEventListener('click', () => void copy(byId('mcp-url'),
 byId('copy-client').addEventListener('click', () => void copy(byId('oauth-client-id'), 'client ID'));
 for (const id of ['dialog-close', 'dialog-cancel']) byId(id).addEventListener('click', () => dialog.close());
 dialog.addEventListener('cancel', (event) => { if (dialogBusy) event.preventDefault(); });
+dialog.addEventListener('close', () => {
+  if (dialog.open) return;
+  for (const wrapper of dialog.querySelectorAll('.password-field')) {
+    wrapper.querySelector('input').value = '';
+    setPasswordVisibility(wrapper, false);
+  }
+});
+for (const password of document.querySelectorAll('input[type=password]')) passwordField(password.closest('label'));
+document.addEventListener('reset', (event) => maskPasswordFields(event.target));
 
 byId('dialog-form').addEventListener('submit', async (event) => {
   event.preventDefault();
