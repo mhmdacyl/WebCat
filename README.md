@@ -1,0 +1,76 @@
+# WebCat
+
+WebCat publishes static web apps and PWAs from a browser dashboard or an MCP client. Upload a standalone `.html` or `.htm` file, a ZIP, or a folder containing a built site. Each release gets a stable HTTPS link on its own hostname.
+
+## Install
+
+```sh
+docker pull "<WEBCAT_IMAGE_REFERENCE>"
+```
+
+**Docker Compose** — Copy `.env.example` to `.env`. Generate a first-run setup key with `openssl rand -hex 32` and set `WEBCAT_SETUP_KEY`. To connect ChatGPT, generate a second secret and set `WEBCAT_OAUTH_CLIENT_SECRET`. Then run `docker compose up -d`. Compose keeps the three upstream ports on loopback by default. If the reverse proxy runs on a separate LAN host, set `WEBCAT_PUBLISH_ADDRESS` to the Docker host's private address and restrict incoming traffic to the proxy.
+
+**Unraid** — Create the persistent directory with `install -d -o 99 -g 100 -m 750 /mnt/user/appdata/webcat`. Save `templates/webcat.xml` to `/boot/config/plugins/dockerMan/templates-user/my-webcat.xml`. Select WebCat from **Docker → Add Container**, set the setup key and optional ChatGPT client secret, then apply the template. The template runs as UID 99 and GID 100. Unraid container configuration
+
+### DNS and HTTPS proxy
+
+| Hostname | Container port | Access |
+| --- | --- | --- |
+| `<DASHBOARD_HOST>` | `8787` | Private dashboard over LAN or VPN |
+| `*.pwa-apps.<APPS_DOMAIN>` | `8788` | Public app links |
+| `<MCP_HOST>` | `8789` | Public MCP, OAuth, and temporary upload links |
+
+Point the two public DNS routes at your existing HTTPS reverse proxy. Use a browser-trusted certificate for `<MCP_HOST>` and a wildcard certificate for `*.pwa-apps.<APPS_DOMAIN>`. Configure private DNS and a trusted certificate for the dashboard. Limit the dashboard route to LAN or VPN users at the proxy and keep the upstream ports off the internet. Preserve the incoming `Host` header, forward the `Authorization` header, and allow request bodies of at least `110m` on the dashboard and MCP routes. For NGINX, set `proxy_set_header Host $host;` and `client_max_body_size 110m;` on those routes. Route the entire MCP hostname so OAuth discovery and temporary uploads work. For another domain, change `WEBCAT_ADMIN_URL`, `WEBCAT_APPS_DOMAIN`, and `WEBCAT_MCP_URL` together with the DNS, certs, and proxy routes.
+
+### First sign-in and access
+
+Open the dashboard, enter the setup key, and choose your username and password. This creates the one Owner account. The Owner adds and removes members under **Users**. Members sign in with the password assigned to them and can change it under **Account**. Removing a user revokes their sessions and connections. Their apps stay live until the Owner removes them.
+
+All accounts can browse the catalog and open published apps. Publishers can update files, roll back, or take their own apps offline. The Owner can also remove any app. Public links work in a browser without a WebCat account. A used app hostname stays reserved after removal to protect future deployments from cached content and service workers left in visitors' browsers.
+
+### Backup and restore
+
+The Owner can export a WebCat backup ZIP from **Backups**. It contains user accounts and password hashes, apps and their publication settings, and the files for current and previous revisions. Store the ZIP securely. Keep the deployment environment and reverse-proxy configuration separately.
+
+On a fresh installation, choose **Restore from backup** on the welcome screen and enter the new server's setup key. On an existing installation, the Owner can restore from **Backups**. Restoring an existing instance replaces its active WebCat data with the backup. Review the confirmation, then sign in with an account from the backup after WebCat reloads. Existing sessions and MCP connections are revoked, so reconnect clients from **Connections**. The previous data directory remains available on the server for recovery. Allow enough disk space for the upload, extracted files, and existing data.
+
+For backup files larger than the proxy's normal upload limit, raise the request-body limit and upload timeouts on the private dashboard's backup restore route. The MCP and PWA routes can keep their existing limits.
+
+## Deploy an app
+
+1. Open **Deploy app** and choose a standalone HTML page, a ZIP, or a built folder. Include the HTML launch page and the assets it references.
+2. Select a launch page if WebCat finds several, choose the app name and URL slug, and publish. Turn on SPA routing for client-side routes that need the HTML page as a fallback.
+3. Use **Update** to replace the files at the same URL. WebCat keeps the previous revision available for rollback. The app's own service worker controls how existing browser installations receive offline updates.
+
+For React, Vue, Svelte, and other frameworks, upload the static output from your build. WebCat recognizes common output folders such as `dist`, `build`, and `out`. For source projects, build or export them first. Upload limits are 100 MiB per package, 500 MiB after ZIP extraction, and 10,000 ZIP entries. Browser install and offline features depend on the app's manifest, service worker, and browser support. PWA installation requirements
+
+## Connect Codex, Claude, or ChatGPT
+
+Use `<REMOTE_MCP_ADDRESS>`. All connections inherit the permissions of the WebCat account that created them.
+
+**Codex** — In WebCat **Connections**, create a token. Save it as the `WEBCAT_MCP_TOKEN` environment variable in the shell or desktop session that starts Codex. Add the server to your Codex MCP config.
+
+```toml
+[mcp_servers.webcat]
+url = "<REMOTE_MCP_ADDRESS>"
+bearer_token_env_var = "WEBCAT_MCP_TOKEN"
+```
+
+Ask Codex to deploy your built folder. It can package the folder as a ZIP, call `prepare_upload`, POST the file, and call `deploy_app` with the upload ID. The tool returns the live URL. `update_app` replaces files for an app you own. Codex MCP configuration
+
+```sh
+curl --fail-with-body -F 'file=@webcat-build.zip' "$WEBCAT_UPLOAD_URL"
+```
+
+**Claude** — Add a custom connector using the MCP URL. Choose **API key** with **Authorization: Bearer** and paste a separate token created in WebCat. You can revoke that token from **Connections**. Claude custom connectors
+
+**ChatGPT** — Add a custom MCP server using the MCP URL and OAuth. Use `webcat-chatgpt` as the client ID unless you configured another ID. Enter the client secret from your WebCat configuration. If ChatGPT displays a different redirect URI, copy it exactly into `WEBCAT_OAUTH_REDIRECT_URI` and restart WebCat. When the OAuth page asks for a pairing code, generate a one-time code in WebCat **Connections** and enter it. Your ChatGPT workspace must allow custom MCP servers and write tools. ChatGPT custom MCP
+
+Both Claude and ChatGPT can publish small HTML documents inline. For a ZIP, open the temporary upload page from `prepare_upload`, send the bundle, then ask the client to publish it. All published bundles use the same validation and ownership checks as the dashboard.
+
+## Develop and update
+
+Use Node.js 24 and run `npm ci` and `npm test`. For a local server, set a random `WEBCAT_SETUP_KEY`, run `npm run build` followed by `npm start`, and open `<LOCAL_DASHBOARD_ADDRESS>`. Local apps use `*.apps.localhost:8788`, and the local MCP endpoint is `<LOCAL_MCP_ADDRESS>`.
+
+GitHub Actions tests every change. Release tags such as `v0.1.0` publish `linux/amd64` and `linux/arm64` images as `:0.1.0` and `:latest`. To update an installation, pull the image and recreate the container with its existing `/data` volume or Unraid appdata mapping. Back up `/data` with the container stopped to capture both the database and app files together.
+
