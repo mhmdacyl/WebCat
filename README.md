@@ -2,6 +2,8 @@
 
 WebCat publishes static web apps and PWAs from a browser dashboard or an MCP client. Upload a standalone `.html` or `.htm` file, a ZIP, or a folder containing a built site. Each release gets a stable HTTPS link on its own hostname.
 
+Already installed WebCat? Start with [first-time setup](#first-time-setup).
+
 ## Install
 
 ```sh
@@ -10,7 +12,19 @@ docker pull ghcr.io/mhmdacyl/webcat:latest
 
 **Docker Compose** — Copy `.env.example` to `.env`. Generate a first-run setup key with `openssl rand -hex 32` and set `WEBCAT_SETUP_KEY`. To connect ChatGPT, generate a second secret and set `WEBCAT_OAUTH_CLIENT_SECRET`. Then run `docker compose up -d`. Compose keeps the three upstream ports on loopback by default. If the reverse proxy runs on a separate LAN host, set `WEBCAT_PUBLISH_ADDRESS` to the Docker host's private address and restrict incoming traffic to the proxy.
 
-**Unraid** — Create the persistent directory with `install -d -o 99 -g 100 -m 750 /mnt/user/appdata/webcat`. Save `templates/webcat.xml` to `/boot/config/plugins/dockerMan/templates-user/my-webcat.xml`. Select WebCat from **Docker → Add Container**, set the setup key and optional ChatGPT client secret, then apply the template. The template runs as UID 99 and GID 100. [Unraid container configuration](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/)
+### Unraid
+
+1. Open the **Terminal** (`>_`) in Unraid. On a new installation, create the appdata folder and generate a setup key file. If the key file already exists, keep it and continue to step 2.
+
+   ```sh
+   install -d -o 99 -g 100 -m 750 /mnt/user/appdata/webcat
+   (umask 077 && set -C && openssl rand -hex 32 > /mnt/user/appdata/webcat/setup.key) &&
+     chown 99:100 /mnt/user/appdata/webcat/setup.key
+   ```
+
+2. Save the [WebCat Unraid template](templates/webcat.xml) as `/boot/config/plugins/dockerMan/templates-user/my-webcat.xml`. In Unraid, go to **Docker → Add Container** and select **webcat** from the template list.
+3. Keep **Appdata** set to `/mnt/user/appdata/webcat`. In **Advanced View**, set **Setup key file** to `/data/setup.key`. Leave **First-run setup key** blank when using the file.
+4. Configure either [direct LAN access](#direct-dashboard-access-on-a-trusted-lan) or your [HTTPS proxy](#dns-and-https-proxy). Select **Apply** and wait for WebCat to start. Continue with [first-time setup](#first-time-setup). [Unraid container configuration](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/)
 
 ### Direct dashboard access on a trusted LAN
 
@@ -31,9 +45,25 @@ Apply the configuration and open the LAN URL from your browser.
 
 Point the two public DNS routes at your existing HTTPS reverse proxy. Use a browser-trusted certificate for `pwa-mcp.seal-net.com` and a wildcard certificate for `*.pwa-apps.seal-net.com`. Configure private DNS and a trusted certificate for the dashboard. Limit the dashboard route to LAN or VPN users at the proxy and keep the upstream ports off the internet. Preserve the incoming `Host` header, forward the `Authorization` header, and allow request bodies of at least `110m` on the dashboard and MCP routes. For NGINX, set `proxy_set_header Host $host;` and `client_max_body_size 110m;` on those routes. Route the entire MCP hostname so OAuth discovery and temporary uploads work. For another domain, change `WEBCAT_ADMIN_URL`, `WEBCAT_APPS_DOMAIN`, and `WEBCAT_MCP_URL` together with the DNS, certs, and proxy routes.
 
-### First sign-in and access
+### First-time setup
 
-Open the dashboard, enter the setup key, and choose your username and password. This creates the one Owner account. The Owner adds and removes members under **Users**. Members sign in with the password assigned to them and can change it under **Account**. Removing a user revokes their sessions and connections. Their apps stay live until the Owner removes them.
+The setup key unlocks first-time setup. Keep it private. Once the Owner account exists, you sign in with the username and password for that account.
+
+1. Open the WebCat dashboard. Use **WebUI** from WebCat's Unraid Docker menu if that shortcut points to your configured address. For direct LAN access, open your **LAN dashboard URL**, such as `http://192.168.1.7:8787`. With an HTTPS proxy, open your **Dashboard URL**.
+2. Retrieve your setup key. On Unraid, if you followed the file setup above, open **Terminal** (`>_`) and run this command. Copy the printed key privately.
+
+   ```sh
+   cat /mnt/user/appdata/webcat/setup.key
+   ```
+
+   If you entered the key directly in the Unraid template, use the value you chose for **First-run setup key**. With Docker Compose, use `WEBCAT_SETUP_KEY` from `.env` or the contents of the file configured in `WEBCAT_SETUP_KEY_FILE`.
+3. On the welcome screen, choose one of these paths:
+   - **Set up new WebCat.** Enter a username, a password of at least 12 characters, and the **Setup key**. Select **Create Owner account** to open the dashboard. To add other people, open **Users**.
+   - **Restore from Backup.** Enter the setup key for this installation, select your exported WebCat backup ZIP, and click **Restore backup**. Wait for WebCat to restart, then sign in with an account from the backup.
+
+### User access
+
+The Owner adds and removes members under **Users**. Members sign in with the password assigned to them and can change it under **Account**. Removing a user revokes their sessions and connections. Their apps stay live until the Owner removes them.
 
 All accounts can browse the catalog and open published apps. Publishers can update files, roll back, or take their own apps offline. The Owner can also remove any app. Public links work in a browser without a WebCat account. A used app hostname stays reserved after removal to protect future deployments from cached content and service workers left in visitors' browsers.
 
@@ -41,7 +71,7 @@ All accounts can browse the catalog and open published apps. Publishers can upda
 
 The Owner can export a WebCat backup ZIP from **Backups**. It contains user accounts and password hashes, apps and their publication settings, and the files for current and previous revisions. Store the ZIP securely. Keep the deployment environment and reverse-proxy configuration separately.
 
-On a fresh installation, choose **Restore from backup** on the welcome screen and enter the new server's setup key. On an existing installation, the Owner can restore from **Backups**. Restoring an existing instance replaces its active WebCat data with the backup. Review the confirmation, then sign in with an account from the backup after WebCat reloads. Existing sessions and MCP connections are revoked, so reconnect clients from **Connections**. The previous data directory remains available on the server for recovery. Allow enough disk space for the upload, extracted files, and existing data.
+For a fresh installation, follow [first-time setup](#first-time-setup) and choose **Restore from Backup**. On an existing installation, the Owner can restore from **Backups**. Restoring an existing instance replaces its active WebCat data with the backup. Review the confirmation, then sign in with an account from the backup after WebCat reloads. Existing sessions and MCP connections are revoked, so reconnect clients from **Connections**. The previous data directory remains available on the server for recovery. Allow enough disk space for the upload, extracted files, and existing data.
 
 For backup files larger than the proxy's normal upload limit, raise the request-body limit and upload timeouts on the private dashboard's backup restore route. The MCP and PWA routes can keep their existing limits.
 
