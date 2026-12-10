@@ -90,6 +90,7 @@
         <button type="button" data-view="apps" aria-current="page"><span class="nav-icon nav-icon-apps" aria-hidden="true"></span><span>Apps</span></button>
         <button type="button" data-view="connections"><span class="nav-icon nav-icon-connections" aria-hidden="true"></span><span>Connections</span></button>
         <button type="button" data-view="users" id="user-nav" hidden><span class="nav-icon nav-icon-users" aria-hidden="true"></span><span>Users</span></button>
+        <button type="button" data-view="activity" id="activity-nav" hidden><span class="nav-icon nav-icon-activity" aria-hidden="true"></span><span>Activity</span></button>
         <button type="button" data-view="backup" id="backup-nav" hidden><span class="nav-icon nav-icon-backup" aria-hidden="true"></span><span>Backup</span></button>
         <button type="button" data-view="account"><span class="nav-icon nav-icon-account" aria-hidden="true"></span><span>Account</span></button>
       </nav>
@@ -166,6 +167,21 @@
         </header>
         <p id="user-status" class="feedback" role="status"></p>
         <section class="panel" aria-label="WebCat users"><ul id="user-list" class="rows"></ul></section>
+      </section>
+
+      <section id="view-activity" class="view" aria-labelledby="activity-title" hidden>
+        <header class="section-header">
+          <div><h1 id="activity-title">Activity</h1><p class="muted">Review server events, account actions, and app requests.</p></div>
+        </header>
+        <form id="activity-filters" class="panel activity-filters" aria-label="Filter activity">
+          <label class="activity-search">Search <input type="search" name="search" maxlength="120" autocomplete="off" placeholder="Event, app, user, or IP"></label>
+          <label>Level <select name="level"><option value="">All levels</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option></select></label>
+          <label>Source <select name="source"><option value="">All sources</option><option value="server">Server</option><option value="dashboard">Dashboard</option><option value="apps">Apps</option><option value="mcp">MCP</option></select></label>
+          <label>Results <select name="limit"><option>10</option><option>25</option><option>50</option><option selected>100</option><option>250</option><option>500</option></select></label>
+          <button class="button" type="submit">Refresh</button>
+        </form>
+        <p id="activity-status" class="feedback activity-status" role="status"></p>
+        <ol id="activity-list" class="panel activity-list" role="list" aria-label="Activity events" hidden></ol>
       </section>
 
       <section id="view-backup" class="view" aria-labelledby="backup-title" hidden>

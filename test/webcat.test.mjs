@@ -93,6 +93,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
       WEBCAT_ADMIN_URL: admin, WEBCAT_ADMIN_LAN_URL: '', WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_MCP_LAN_URL: '',
       WEBCAT_APPS_DOMAIN: 'apps.localhost', WEBCAT_APP_HOST_PREFIX: '', WEBCAT_SHARE_URL: '',
       WEBCAT_SETUP_KEY: setupKey, WEBCAT_OAUTH_CLIENT_SECRET: oauthSecret, WEBCAT_OAUTH_REDIRECT_URI: callback,
+      WEBCAT_TRUSTED_PROXY_IPS: '',
     } });
     for (const stream of [service.stdout, service.stderr]) stream.on('data', chunk => { logs += chunk.toString(); });
     for (let attempt = 0; attempt < 100; attempt += 1) {
@@ -231,6 +232,62 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   await json(await api('/apps/example-pwa/rollback', { method: 'POST', cookie: memberCookie }), 200);
   assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
 
+  await t.test('the Owner can filter activity without exposing request secrets', async () => {
+    assert.equal((await api('/activity')).status, 401);
+    assert.equal((await api('/activity', { cookie: memberCookie })).status, 403);
+    const failedPassword = 'password-only-in-the-failed-request';
+    const failedLogin = await api('/login', {
+      method: 'POST', body: { username: 'webcat-member', password: failedPassword },
+    });
+    assert.equal(failedLogin.status, 401);
+
+    const { uploadId: dashboardUpload } = await json(await api('/apps/import', {
+      method: 'POST', cookie: memberCookie, body: bundle,
+    }), 201);
+    const queryValue = 'query-value-not-for-the-log';
+    await json(await api(`/apps/example-pwa/update?private=${queryValue}`, {
+      method: 'POST', cookie: memberCookie, body: { uploadId: dashboardUpload },
+    }), 200);
+    const visit = await requestAtPort(appsPort, host, `/?private=${queryValue}`, {
+      Accept: 'text/html', 'CF-Connecting-IP': '203.0.113.18',
+    });
+    assert.equal(visit.status, 200, visit.text);
+
+    const { events } = await json(await api('/activity?limit=100', { cookie: ownerCookie }), 200);
+    const has = (fields) => events.some(event => Object.entries(fields).every(([key, value]) => event[key] === value));
+    assert.ok(has({ source: 'server', event: 'WebCat started' }));
+    assert.ok(has({ source: 'dashboard', event: 'Sign in', status: 200, actor: 'webcat-member' }));
+    assert.ok(has({ source: 'dashboard', event: 'Update app', status: 200, actor: 'webcat-member', app: 'example-pwa' }));
+    for (const event of ['Publish app', 'Update app']) {
+      assert.ok(has({ source: 'mcp', event, actor: 'webcat-member', app: 'example-pwa' }), event);
+    }
+
+    const warnings = await json(await api('/activity?source=dashboard&level=warning&search=sign%20in&limit=1', {
+      cookie: ownerCookie,
+    }), 200);
+    assert.equal(warnings.events.length, 1);
+    const [warning] = warnings.events;
+    assert.deepEqual([warning.source, warning.level, warning.event, warning.actor, warning.status], [
+      'dashboard', 'warning', 'Sign in', null, 401,
+    ]);
+
+    const visits = await json(await api('/activity?source=apps&search=example-pwa&limit=1', {
+      cookie: ownerCookie,
+    }), 200);
+    assert.equal(visits.events.length, 1);
+    const [opened] = visits.events;
+    assert.deepEqual([opened.event, opened.actor, opened.app, opened.ip, opened.status], [
+      'Open app', null, 'example-pwa', '127.0.0.1', 200,
+    ]);
+    assert.ok(Number.isFinite(Date.parse(opened.timestamp)));
+    assert.ok(Number.isFinite(opened.durationMs) && opened.durationMs >= 0);
+
+    const serialized = JSON.stringify(events);
+    for (const value of [password, failedPassword, token, setupKey, uploadId, dashboardUpload, queryValue, ownerCookie.split('=')[1]]) {
+      assert.ok(!serialized.includes(value), 'activity excludes private request data');
+    }
+  });
+
   const oauthMetadata = await json(await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`), 200);
   assert.equal(oauthMetadata.issuer, `${mcpOrigin}/`);
   const verifier = randomBytes(32).toString('base64url');
@@ -309,7 +366,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
 
 test('the optional LAN dashboard and MCP endpoint use their own hosts and authentication', { timeout: 15_000 }, async t => {
   const [adminPort, appsPort, mcpPort] = await Promise.all([freePort(), freePort(), freePort()]);
-  const primary = new URL('https://pwa.example.test');
+  const primary = new URL('https://pwa.example.com');
   const lan = new URL('http://192.168.50.10:8787');
   const primaryMcp = new URL('https://mcp.webcat.example.test/mcp');
   const lanMcp = new URL('http://192.168.50.10:8789/mcp');
@@ -322,7 +379,7 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     WEBCAT_SETUP_KEY: setupKey, WEBCAT_SETUP_KEY_FILE: '', WEBCAT_ADMIN_URL: primary.origin,
     WEBCAT_ADMIN_LAN_URL: lan.origin, WEBCAT_MCP_URL: primaryMcp.href, WEBCAT_MCP_LAN_URL: lanMcp.href,
     WEBCAT_OAUTH_CLIENT_SECRET: randomBytes(24).toString('hex'), WEBCAT_OAUTH_CLIENT_SECRET_FILE: '',
-    WEBCAT_APPS_DOMAIN: 'example.test', WEBCAT_APP_HOST_PREFIX: 'webcat-', WEBCAT_SHARE_URL: primary.origin,
+    WEBCAT_APPS_DOMAIN: 'example.com', WEBCAT_APP_HOST_PREFIX: 'webcat-', WEBCAT_SHARE_URL: primary.origin,
   } });
   const exited = once(service, 'exit');
   let logs = '';
@@ -350,7 +407,7 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
   assert.match((await dashboard(primary, '/')).text, /WebCat/);
   assert.match((await dashboard(lan, '/')).text, /WebCat/);
   assert.equal((await dashboard(new URL('http://192.168.50.10:8788'), '/')).status, 404);
-  assert.equal((await dashboard(new URL('http://192.168.1.99:8787'), '/', {
+  assert.equal((await dashboard(new URL('http://192.168.50.99:8787'), '/', {
     headers: { 'X-Forwarded-Host': lan.host },
   })).status, 404);
 
@@ -409,7 +466,7 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
   assert.equal(unauthorized.headers['www-authenticate'], 'Bearer');
   const bearer = { Authorization: `Bearer ${token}` };
   assert.equal((await mcpTool(lanMcp, { ...bearer, Origin: 'https://foreign.example.test' })).status, 403);
-  assert.equal((await mcpTool(new URL('http://192.168.1.99:8789/mcp'), {
+  assert.equal((await mcpTool(new URL('http://192.168.50.99:8789/mcp'), {
     ...bearer, 'X-Forwarded-Host': lanMcp.host,
   })).status, 404);
 
@@ -432,7 +489,7 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     const slug = 'shared-app';
     const alias = `/${slug}`;
     const publicLink = new URL(alias, primary).href;
-    const appUrl = new URL(`https://webcat-${slug}.example.test/`);
+    const appUrl = new URL(`https://webcat-${slug}.example.com/`);
     const query = '?view=items&source=share%20link';
     const target = new URL(query, appUrl).href;
     const publicRequest = (path, method) => requestAtPort(adminPort, primary.hostname, path, { Host: primary.host }, method);
@@ -478,7 +535,7 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     const asset = await requestAtPort(appsPort, appUrl.hostname, '/index.html', { Host: appUrl.host });
     assert.equal(asset.status, 200, asset.text);
     assert.match(asset.text, /Share link fixture/);
-    assert.equal((await requestAtPort(appsPort, 'shared-app.example.test', '/', { Host: 'shared-app.example.test' })).status, 404);
+    assert.equal((await requestAtPort(appsPort, 'shared-app.example.com', '/', { Host: 'shared-app.example.com' })).status, 404);
 
     const disabled = await dashboard(primary, `/api/apps/${slug}/state`, {
       headers: primaryHeaders, body: { enabled: false },
