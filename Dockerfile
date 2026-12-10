@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
-FROM node:24-bookworm-slim AS build
+FROM node:25-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --no-audit --no-fund
 COPY src ./src
 RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 
-FROM node:24-bookworm-slim
+FROM node:25-bookworm-slim
 LABEL org.opencontainers.image.source="https://github.com/mhmdacyl/WebCat" \
       org.opencontainers.image.title="WebCat" \
       org.opencontainers.image.description="Self-hosted web app deployments with a browser dashboard and MCP."
