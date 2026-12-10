@@ -37,11 +37,12 @@ function failure(message: string): CallToolResult {
 
 export function createMcp(db: DatabaseSync, options: {
   url: URL;
+  lanUrl?: URL;
   accounts: ReturnType<typeof createAccounts>;
   deploy: ReturnType<typeof createDeployments>;
   oauth: ReturnType<typeof createOAuth>;
 }) {
-  const { url, accounts, deploy, oauth } = options;
+  const { url, lanUrl, accounts, deploy, oauth } = options;
   const router = express.Router();
   const challenge = `Bearer resource_metadata="${getOAuthProtectedResourceMetadataUrl(url)}", scope="${manageScope}", error="invalid_token", error_description="Connect your WebCat account to continue"`;
   router.use(noStore);
@@ -58,15 +59,14 @@ export function createMcp(db: DatabaseSync, options: {
     return undefined;
   }
 
-  function authenticated(req: express.Request) {
-    const bearer = /^Bearer ([\w-]{20,200})$/i.exec(req.get('Authorization') || '')?.[1];
-    return bearer ? accounts.authenticateToken(bearer) ?? oauth.actorForAccessToken(bearer) : null;
+  function requestUrl(req: express.Request) {
+    return lanUrl && req.headers.host?.toLowerCase() === lanUrl.host ? lanUrl : url;
   }
 
-  const acceptableOrigin = (req: express.Request) => {
-    const origin = req.get('Origin');
-    return !origin || [url.origin, 'https://chatgpt.com', 'https://claude.ai'].includes(origin);
-  };
+  function authenticated(req: express.Request, allowOAuth: boolean) {
+    const bearer = /^Bearer ([\w-]{20,200})$/i.exec(req.get('Authorization') || '')?.[1];
+    return bearer ? accounts.authenticateToken(bearer) ?? (allowOAuth ? oauth.actorForAccessToken(bearer) : null) : null;
+  }
 
   router.route('/upload/:key')
     .get((req, res) => {
@@ -77,11 +77,14 @@ export function createMcp(db: DatabaseSync, options: {
         <form method="post" enctype="multipart/form-data"><label>ZIP bundle <input required name="file" type="file" accept=".zip,application/zip"></label><button>Upload bundle</button></form></main></html>`);
     })
     .post(async (req, res) => {
-      if (req.get('Origin') && req.get('Origin') !== url.origin) throw httpError(403, 'Open the WebCat upload page directly.');
+      res.locals.activity = { event: 'Upload app bundle' };
+      const origin = req.get('Origin');
+      if (origin && origin !== requestUrl(req).origin) throw httpError(403, 'Open the WebCat upload page directly.');
       if (!req.is('multipart/form-data')) throw httpError(415, 'Send the ZIP as a multipart file field named file.');
       const upload = ticket(req.params.key);
       const actor = upload ? accounts.getActor(upload.user_id) : null;
       if (!upload || !actor || upload.state !== 0) throw httpError(404, 'This upload link is unavailable or expired.');
+      res.locals.actor = actor;
       const rowKey = digest(req.params.key);
       db.prepare('UPDATE mcp_upload_tickets SET state = 1 WHERE digest = ?').run(rowKey);
       try {
@@ -111,45 +114,66 @@ export function createMcp(db: DatabaseSync, options: {
   }
 
   router.all(url.pathname, express.json({ limit: '2mb' }), async (req, res) => {
-    if (!acceptableOrigin(req)) return res.status(403).json({ error: 'Unrecognized MCP origin.' });
-    const actor = authenticated(req);
-    if (!actor && !oauth.enabled) {
+    const endpoint = requestUrl(req);
+    const origin = req.get('Origin');
+    const trustedClientOrigin = endpoint === url && (origin === 'https://chatgpt.com' || origin === 'https://claude.ai');
+    if (origin && origin !== endpoint.origin && !trustedClientOrigin) {
+      res.locals.activity = { event: 'Reject MCP origin' };
+      return res.status(403).json({ error: 'Unrecognized MCP origin.' });
+    }
+    const allowOAuth = endpoint === url && oauth.enabled;
+    const actor = authenticated(req, allowOAuth);
+    res.locals.actor = actor;
+    if (!actor && !allowOAuth) {
+      res.locals.activity = { event: 'MCP authentication' };
       return res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'A WebCat connection token is required.' });
     }
     if (req.method !== 'POST') return res.set('Allow', 'POST').sendStatus(405);
-    const server = new McpServer({ name: 'WebCat', version: '0.1.0' }, {
+    const server = new McpServer({ name: 'WebCat', version: '0.1.8' }, {
       instructions: 'List deployments or publish a ready-to-host app. Open URLs are public. Only change or replace apps owned by your connected account. For binary or multi-file bundles, prepare a ZIP upload, send its bytes to the returned link, then call deploy_app or update_app with its ID.',
     });
     const securitySchemes = [{ type: 'oauth2', scopes: [manageScope] }];
-    const meta = oauth.enabled ? { securitySchemes } : undefined;
+    const meta = allowOAuth ? { securitySchemes } : undefined;
     const version = actor ? accounts.getCredentialVersion(actor.id) : null;
     const publish = async (user: Actor, input: { html?: string; uploadId?: string; replaceSlug?: string }) => {
       const uploadId = await packageId(user, input);
       if (version === null || accounts.getCredentialVersion(user.id) !== version) throw httpError(401, 'Your WebCat connection is no longer active.');
-      return deploy.publish(user, { ...input, uploadId });
+      const app = await deploy.publish(user, { ...input, uploadId });
+      res.locals.activity.app = app.slug;
+      return app;
     };
-    async function withActor(action: (user: Actor) => unknown | Promise<unknown>): Promise<CallToolResult> {
-      if (!actor) return { ...failure('Connect your WebCat account first.'), _meta: { 'mcp/www_authenticate': [challenge] } };
+    async function withActor(event: string, action: (user: Actor) => unknown | Promise<unknown>): Promise<CallToolResult> {
+      res.locals.activity = { event };
+      if (!actor) {
+        res.locals.activity.level = 'warning';
+        return { ...failure('Connect your WebCat account first.'), _meta: { 'mcp/www_authenticate': [challenge] } };
+      }
       try {
         return result({ result: await action(actor) });
       } catch (err) {
         if (err instanceof Error && 'status' in err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+          res.locals.activity.level = 'warning';
           return failure(err.message);
         }
+        res.locals.activity.level = 'error';
         console.error('WebCat tool failed', err);
         return failure('WebCat could not complete the operation.');
       }
     }
     server.registerTool('list_apps', {
       title: 'List WebCat apps', description: 'Show app names, owners, publication status, and links.', annotations: { readOnlyHint: true, openWorldHint: false }, _meta: meta,
-    }, () => withActor(user => deploy.list(user)));
+    }, () => withActor('List apps', user => deploy.list(user)));
     server.registerTool('get_app', {
       title: 'Inspect a WebCat app', description: 'Read a WebCat deployment by its slug.', inputSchema: { slug: slugInput }, annotations: { readOnlyHint: true, openWorldHint: false }, _meta: meta,
-    }, ({ slug }) => withActor(user => deploy.get(user, slug)));
+    }, ({ slug }) => withActor('Inspect app', user => {
+      const app = deploy.get(user, slug);
+      res.locals.activity.app = app.slug;
+      return app;
+    }));
     server.registerTool('prepare_upload', {
       title: 'Prepare a WebCat ZIP upload', description: 'Create a temporary upload link. POST the ZIP as the multipart file field or open the link in a browser.',
       annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: false }, _meta: meta,
-    }, () => withActor(user => {
+    }, () => withActor('Prepare app upload', user => {
       const id = key();
       const deadline = Date.now() + ttl;
       db.prepare('DELETE FROM mcp_upload_tickets WHERE expires_at <= ?').run(Date.now());
@@ -157,16 +181,16 @@ export function createMcp(db: DatabaseSync, options: {
       if (active.total >= 20) throw httpError(429, 'Too many upload links are active. Wait for a link to expire.');
       db.prepare('INSERT INTO mcp_upload_tickets (digest,user_id,credential_version,expires_at) VALUES (?,?,?,?)')
         .run(digest(id), user.id, accounts.getCredentialVersion(user.id), deadline);
-      return { uploadId: id, uploadUrl: new URL(`/upload/${id}`, url).href, expiresAt: new Date(deadline).toISOString() };
+      return { uploadId: id, uploadUrl: new URL(`/upload/${id}`, endpoint).href, expiresAt: new Date(deadline).toISOString() };
     }));
     server.registerTool('deploy_app', {
       title: 'Publish a WebCat app', description: 'Publish a new public app from inline HTML or a finished ZIP upload. Returns the live URL.',
       inputSchema: { ...packageFields, name: appName.optional(), slug: slugInput.optional() }, annotations: { destructiveHint: false, openWorldHint: true }, _meta: meta,
-    }, input => withActor(user => publish(user, input)));
+    }, input => withActor('Publish app', user => publish(user, input)));
     server.registerTool('update_app', {
       title: 'Update a WebCat app', description: 'Replace files for an app owned by your account. Its published URL is retained.',
       inputSchema: { ...packageFields, slug: slugInput, expectedRevision: z.number().int().positive().optional() }, annotations: { destructiveHint: true, openWorldHint: true }, _meta: meta,
-    }, input => withActor(user => publish(user, { ...input, replaceSlug: input.slug })));
+    }, input => withActor('Update app', user => publish(user, { ...input, replaceSlug: input.slug })));
 
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => { void server.close(); });
