@@ -124,7 +124,7 @@ export function createMcp(db: DatabaseSync, options: {
       return res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'A WebCat connection token is required.' });
     }
     if (req.method !== 'POST') return res.set('Allow', 'POST').sendStatus(405);
-    const server = new McpServer({ name: 'WebCat', version: '0.1.5' }, {
+    const server = new McpServer({ name: 'WebCat', version: '0.1.6' }, {
       instructions: 'List deployments or publish a ready-to-host app. Open URLs are public. Only change or replace apps owned by your connected account. For binary or multi-file bundles, prepare a ZIP upload, send its bytes to the returned link, then call deploy_app or update_app with its ID.',
     });
     const securitySchemes = [{ type: 'oauth2', scopes: [manageScope] }];
