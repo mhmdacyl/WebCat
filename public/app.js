@@ -665,9 +665,11 @@ async function loadConnections() {
     byId('oauth-client-id').textContent = config.oauthClientId;
     byId('oauth-client-row').hidden = !config.oauthConfigured;
     byId('pair-chatgpt').hidden = !config.oauthConfigured;
-    byId('oauth-help').textContent = config.oauthConfigured
-      ? 'Set up the MCP endpoint using OAuth, then enter a pairing code on the WebCat authorization screen.'
-      : 'Ask the server administrator to configure ChatGPT OAuth.';
+    byId('oauth-help').textContent = config.mcpUsesLan
+      ? 'Open the HTTPS dashboard to connect ChatGPT.'
+      : config.oauthConfigured
+        ? 'Set up the MCP endpoint using OAuth, then enter a pairing code on the WebCat authorization screen.'
+        : 'Ask the server administrator to configure ChatGPT OAuth.';
     renderTokens(tokens);
     byId('connection-content').hidden = false;
     feedback(status);

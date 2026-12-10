@@ -89,7 +89,8 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     service = spawn(process.execPath, ['dist/main.js'], { env: {
       ...process.env, WEBCAT_BIND_ADDRESS: '127.0.0.1', WEBCAT_DATA_DIR: dataDir,
       WEBCAT_ADMIN_PORT: String(adminPort), WEBCAT_APPS_PORT: String(appsPort), WEBCAT_MCP_PORT: String(mcpPort),
-      WEBCAT_ADMIN_URL: admin, WEBCAT_ADMIN_LAN_URL: '', WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_APPS_DOMAIN: 'apps.localhost',
+      WEBCAT_ADMIN_URL: admin, WEBCAT_ADMIN_LAN_URL: '', WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_MCP_LAN_URL: '',
+      WEBCAT_APPS_DOMAIN: 'apps.localhost',
       WEBCAT_SETUP_KEY: setupKey, WEBCAT_OAUTH_CLIENT_SECRET: oauthSecret, WEBCAT_OAUTH_REDIRECT_URI: callback,
     } });
     for (const stream of [service.stdout, service.stderr]) stream.on('data', chunk => { logs += chunk.toString(); });
@@ -256,10 +257,12 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   assert.equal((await json(restoredLogin, 200)).user.role, 'member');
 });
 
-test('the optional LAN dashboard uses its own origin and host-only cookie', { timeout: 15_000 }, async t => {
+test('the optional LAN dashboard and MCP endpoint use their own hosts and authentication', { timeout: 15_000 }, async t => {
   const [adminPort, appsPort, mcpPort] = await Promise.all([freePort(), freePort(), freePort()]);
   const primary = new URL('https://webcat.example.test');
   const lan = new URL('http://192.168.1.7:8787');
+  const primaryMcp = new URL('https://mcp.webcat.example.test/mcp');
+  const lanMcp = new URL('http://192.168.1.7:8789/mcp');
   const dir = await mkdtemp(join(tmpdir(), 'webcat-lan-'));
   const setupKey = randomBytes(24).toString('hex');
   const user = { username: 'lan-owner', password: 'sample password for LAN test' };
@@ -267,7 +270,9 @@ test('the optional LAN dashboard uses its own origin and host-only cookie', { ti
     ...process.env, WEBCAT_BIND_ADDRESS: '127.0.0.1', WEBCAT_DATA_DIR: dir,
     WEBCAT_ADMIN_PORT: String(adminPort), WEBCAT_APPS_PORT: String(appsPort), WEBCAT_MCP_PORT: String(mcpPort),
     WEBCAT_SETUP_KEY: setupKey, WEBCAT_SETUP_KEY_FILE: '', WEBCAT_ADMIN_URL: primary.origin,
-    WEBCAT_ADMIN_LAN_URL: lan.origin, WEBCAT_MCP_URL: `http://127.0.0.1:${mcpPort}/mcp`, WEBCAT_APPS_DOMAIN: 'apps.localhost',
+    WEBCAT_ADMIN_LAN_URL: lan.origin, WEBCAT_MCP_URL: primaryMcp.href, WEBCAT_MCP_LAN_URL: lanMcp.href,
+    WEBCAT_OAUTH_CLIENT_SECRET: randomBytes(24).toString('hex'), WEBCAT_OAUTH_CLIENT_SECRET_FILE: '',
+    WEBCAT_APPS_DOMAIN: 'apps.localhost',
   } });
   const exited = once(service, 'exit');
   let logs = '';
@@ -275,7 +280,7 @@ test('the optional LAN dashboard uses its own origin and host-only cookie', { ti
   t.after(async () => {
     if (service.exitCode === null && service.signalCode === null) service.kill();
     await exited;
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   function dashboard(url, path, { body, method = body ? 'POST' : 'GET', origin = url.origin, headers = {} } = {}) {
@@ -328,13 +333,63 @@ test('the optional LAN dashboard uses its own origin and host-only cookie', { ti
   assert.equal((await dashboard(lan, '/api/users', {
     headers: { Cookie: primaryHeaders.Cookie.slice('__Host-'.length) },
   })).status, 401);
+
+  for (const [dashboardUrl, headers, endpoint, oauthConfigured] of [
+    [primary, primaryHeaders, primaryMcp, true],
+    [lan, lanHeaders, lanMcp, false],
+  ]) {
+    const config = await dashboard(dashboardUrl, '/api/config', { headers });
+    assert.equal(config.status, 200, config.text);
+    const { mcpUrl, oauthConfigured: oauth } = JSON.parse(config.text);
+    assert.deepEqual({ mcpUrl, oauth }, { mcpUrl: endpoint.href, oauth: oauthConfigured });
+  }
+
+  const tokenResponse = await dashboard(lan, '/api/connections/tokens', { headers: lanHeaders, body: { name: 'LAN test' } });
+  assert.equal(tokenResponse.status, 201, tokenResponse.text);
+  const { token } = JSON.parse(tokenResponse.text);
+
+  function mcpTool(endpoint, headers = {}) {
+    return requestAtPort(mcpPort, endpoint.hostname, endpoint.pathname, {
+      Host: endpoint.host, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', ...headers,
+    }, 'POST', JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'prepare_upload' } }));
+  }
+
+  const unauthorized = await mcpTool(lanMcp);
+  assert.equal(unauthorized.status, 401);
+  assert.equal(unauthorized.headers['www-authenticate'], 'Bearer');
+  const bearer = { Authorization: `Bearer ${token}` };
+  assert.equal((await mcpTool(lanMcp, { ...bearer, Origin: 'https://foreign.example.test' })).status, 403);
+  assert.equal((await mcpTool(new URL('http://192.168.1.99:8789/mcp'), {
+    ...bearer, 'X-Forwarded-Host': lanMcp.host,
+  })).status, 404);
+
+  const metadataPath = '/.well-known/oauth-protected-resource/mcp';
+  assert.equal((await requestAtPort(mcpPort, lanMcp.hostname, metadataPath, { Host: lanMcp.host })).status, 404);
+  const metadata = await requestAtPort(mcpPort, primaryMcp.hostname, metadataPath, { Host: primaryMcp.host });
+  assert.equal(metadata.status, 200, metadata.text);
+  assert.equal(JSON.parse(metadata.text).resource, primaryMcp.href);
+
+  for (const endpoint of [primaryMcp, lanMcp]) {
+    const prepared = await mcpTool(endpoint, bearer);
+    assert.equal(prepared.status, 200, prepared.text);
+    const { uploadId, uploadUrl } = JSON.parse(prepared.text).result.structuredContent.result;
+    assert.equal(uploadUrl, new URL(`/upload/${uploadId}`, endpoint).href);
+    const upload = await requestAtPort(mcpPort, endpoint.hostname, new URL(uploadUrl).pathname, { Host: endpoint.host });
+    assert.equal(upload.status, 200, upload.text);
+  }
 });
 
-test('the optional LAN dashboard rejects public IPs and paths at startup', async () => {
+test('the optional LAN endpoints reject public IPs and unexpected paths at startup', async () => {
   const run = promisify(execFile);
-  for (const candidate of ['http://8.8.8.8:8787', 'http://192.168.1.7:8787/path']) {
+  for (const [name, candidate] of [
+    ['WEBCAT_ADMIN_LAN_URL', 'http://8.8.8.8:8787'],
+    ['WEBCAT_ADMIN_LAN_URL', 'http://192.168.1.7:8787/path'],
+    ['WEBCAT_MCP_LAN_URL', 'http://8.8.8.8:8789/mcp'],
+    ['WEBCAT_MCP_LAN_URL', 'http://192.168.1.7:8789/other'],
+  ]) {
     await assert.rejects(run(process.execPath, ['dist/main.js'], { timeout: 5000, env: {
-      ...process.env, WEBCAT_ADMIN_URL: 'https://webcat.example.test', WEBCAT_ADMIN_LAN_URL: candidate,
-    } }), error => error.code === 1 && /WEBCAT_ADMIN_LAN_URL/.test(error.stderr));
+      ...process.env, WEBCAT_ADMIN_URL: 'https://webcat.example.test', WEBCAT_ADMIN_LAN_URL: '', WEBCAT_MCP_LAN_URL: '',
+      [name]: candidate,
+    } }), error => error.code === 1 && error.stderr.includes(name));
   }
 });

@@ -41,16 +41,16 @@ function endpoint(value: string, path: string, name: string) {
   return url;
 }
 
-function lanEndpoint(value: string | undefined) {
+function lanEndpoint(value: string | undefined, path: '/' | '/mcp', name: string) {
   if (!value) return undefined;
-  const address = /^http:\/\/(\d{1,3}(?:\.\d{1,3}){3})(?::[1-9]\d{0,4})?\/?$/.exec(value)?.[1];
+  const address = /^http:\/\/(\d{1,3}(?:\.\d{1,3}){3})(?::[1-9]\d{0,4})?(?:\/mcp|\/)?$/.exec(value)?.[1];
   if (address && isIPv4(address) && URL.canParse(value)) {
+    const url = new URL(value);
     const [first, second] = address.split('.').map(Number);
-    if (first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168)) {
-      return new URL(value);
-    }
+    const privateAddress = first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+    if (privateAddress && url.pathname === path) return url;
   }
-  throw new Error('Set WEBCAT_ADMIN_LAN_URL to an HTTP origin with a private IPv4 address.');
+  throw new Error(`Set ${name} to an HTTP URL with a private IPv4 address and the expected path ${path}.`);
 }
 
 function secureHeaders(app: express.Express) {
@@ -76,13 +76,15 @@ const adminPort = port(configuration.WEBCAT_ADMIN_PORT, 8787);
 const appsPort = port(configuration.WEBCAT_APPS_PORT, 8788);
 const mcpPort = port(configuration.WEBCAT_MCP_PORT, 8789);
 const adminUrl = endpoint(configuration.WEBCAT_ADMIN_URL || `http://localhost:${adminPort}`, '/', 'WEBCAT_ADMIN_URL');
-const adminLanUrl = lanEndpoint(configuration.WEBCAT_ADMIN_LAN_URL);
+const adminLanUrl = lanEndpoint(configuration.WEBCAT_ADMIN_LAN_URL, '/', 'WEBCAT_ADMIN_LAN_URL');
 const adminOrigins = new Map([[adminUrl.host, adminUrl.origin]]);
 if (adminLanUrl) {
   if (adminOrigins.has(adminLanUrl.host)) throw new Error('Use distinct hostnames or ports for the two WebCat dashboard URLs.');
   adminOrigins.set(adminLanUrl.host, adminLanUrl.origin);
 }
 const mcpUrl = endpoint(configuration.WEBCAT_MCP_URL || `http://localhost:${mcpPort}/mcp`, '/mcp', 'WEBCAT_MCP_URL');
+const mcpLanUrl = lanEndpoint(configuration.WEBCAT_MCP_LAN_URL, '/mcp', 'WEBCAT_MCP_LAN_URL');
+if (mcpLanUrl?.host === mcpUrl.host) throw new Error('Use distinct hostnames or ports for the two WebCat MCP URLs.');
 const appsDomain = (configuration.WEBCAT_APPS_DOMAIN || 'apps.localhost').toLowerCase();
 const localApps = appsDomain.endsWith('.localhost');
 const oauthRedirect = configuration.WEBCAT_OAUTH_REDIRECT_URI || 'https://chatgpt.com/connector_platform_oauth_redirect';
@@ -166,8 +168,10 @@ function startWebcat(instance: string | null) {
   };
   const createInput = z.object({ ...appFields, name: z.string().trim().min(1).max(120).optional(), slug: z.string().trim().min(1).max(63).optional() });
   const updateInput = z.object({ ...appFields, expectedRevision: z.number().int().positive().optional() });
-  admin.get('/api/config', (_req, res) => {
-    res.json({ mcpUrl: mcpUrl.href, oauthClientId, oauthConfigured: oauth.enabled });
+  admin.get('/api/config', (req, res) => {
+    const connectionUrl = mcpLanUrl && req.headers.host?.toLowerCase() === adminLanUrl?.host ? mcpLanUrl : mcpUrl;
+    const mcpUsesLan = connectionUrl === mcpLanUrl;
+    res.json({ mcpUrl: connectionUrl.href, mcpUsesLan, oauthClientId, oauthConfigured: !mcpUsesLan && oauth.enabled });
   });
   admin.get('/api/backup', async (_req, res) => {
     if (res.locals.actor.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can export a backup.');
@@ -217,9 +221,12 @@ function startWebcat(instance: string | null) {
 
   const mcp = express();
   secureHeaders(mcp);
-  mcp.use(exactHost(mcpUrl.host));
-  mcp.use(oauth.router);
-  mcp.use(createMcp(db, { url: mcpUrl, accounts, deploy, oauth }));
+  mcp.use(exactHost(...(mcpLanUrl ? [mcpUrl.host, mcpLanUrl.host] : [mcpUrl.host])));
+  mcp.use((req, res, next) => {
+    if (req.headers.host?.toLowerCase() === mcpUrl.host) oauth.router(req, res, next);
+    else next();
+  });
+  mcp.use(createMcp(db, { url: mcpUrl, lanUrl: mcpLanUrl, accounts, deploy, oauth }));
   mcp.use(handleError);
 
   const servers = [createServer({ requestTimeout: 60 * 60 * 1000 }, admin), createServer(apps), createServer(mcp)];
