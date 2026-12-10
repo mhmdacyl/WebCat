@@ -6,12 +6,15 @@ import type { DatabaseSync } from 'node:sqlite';
 import { Router, type Request, type Response } from 'express';
 import mime from 'mime-types';
 import type { Actor } from './accounts.js';
+import { entryUrl, safeRequestPath } from './deployment/asset-paths.js';
+import { findHostedIcon } from './deployment/icons.js';
 import { importPackage, indexNames, inspectInlineHtml, problem, type LaunchPage, type Package, type UploadKind } from './deployment/packages.js';
 
 const uploadLifetime = 30 * 60 * 1000;
 const retentionPeriod = 5 * 60 * 1000;
 const validSlug = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const validId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const iconCacheLimit = 256;
 const cleanName = (value: string) => value.normalize('NFC').replace(/[\u0000-\u001f\u007f]/gu, '').trim();
 
 type Settings = {
@@ -19,6 +22,8 @@ type Settings = {
   appsDomain: string;
   appScheme: string;
   appPort?: string | number;
+  appHostPrefix?: string;
+  shareUrl?: URL;
   isActiveUser: (id: number) => boolean;
 };
 type Publish = {
@@ -70,22 +75,6 @@ type Staged = {
   receipt: string | null;
 };
 
-function safeRequestPath(path: string): string | undefined {
-  try {
-    const segments = path.slice(1).split('/').map(segment => decodeURIComponent(segment).normalize('NFC'));
-    if (segments.at(-1) === '') segments.pop();
-    if (segments.some(segment => !segment || /[\\/:\u0000-\u001f\u007f]/u.test(segment)
-      || /[. ]$/.test(segment) || segment.startsWith('.') && segment !== '.well-known')) return;
-    return segments.join('/');
-  } catch {
-    return undefined;
-  }
-}
-
-function entryUrl(entry: string): string {
-  return `/${entry.split('/').map(encodeURIComponent).join('/')}`;
-}
-
 function statOrMissing(path: string) {
   try {
     return statSync(path);
@@ -105,6 +94,10 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
   const incoming = join(base, 'incoming');
   const revisions = join(base, 'revisions');
   const appDomain = settings.appsDomain.toLowerCase();
+  const appHostPrefix = settings.appHostPrefix?.toLowerCase() ?? '';
+  const appHostSuffix = `.${appDomain}`;
+  const appPortSuffix = settings.appPort ? `:${settings.appPort}` : '';
+  const maxShortSlugLength = 63 - appHostPrefix.length;
   let revisionPins = 0;
   mkdirSync(incoming, { recursive: true });
   mkdirSync(revisions, { recursive: true });
@@ -128,8 +121,35 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
 
   const bySlug = db.prepare('SELECT a.*, r.number, r.root, r.entry, r.size, r.spa FROM webcat_apps a JOIN webcat_revisions r ON a.active = r.id WHERE a.slug = ?');
   const all = db.prepare('SELECT a.*, r.number, r.root, r.entry, r.size, r.spa FROM webcat_apps a JOIN webcat_revisions r ON a.active = r.id ORDER BY a.updated_at DESC, a.slug');
+  const reservedSlug = db.prepare('SELECT 1 FROM webcat_reserved_slugs WHERE slug = ?');
   const upload = db.prepare('SELECT * FROM webcat_uploads WHERE id = ?');
-  const appOrigin = (slug: string) => `${settings.appScheme}://${slug}.${appDomain}${settings.appPort ? `:${settings.appPort}` : ''}`;
+  const iconCache = new Map<string, ReturnType<typeof findHostedIcon>>();
+  const longHostSlugs = new Map<string, string>();
+
+  function hostLabel(slug: string) {
+    // After the host prefix, a leading dash distinguishes an alias from a literal slug.
+    return slug.length <= maxShortSlugLength ? slug : `-${createHash('sha256').update(slug).digest('hex').slice(0, 32)}`;
+  }
+
+  for (const { slug } of db.prepare('SELECT slug FROM webcat_reserved_slugs WHERE length(slug) > ?').all(maxShortSlugLength) as { slug: string }[]) {
+    const label = hostLabel(slug);
+    if (longHostSlugs.has(label)) throw new Error('Two reserved application names resolve to the same hostname.');
+    longHostSlugs.set(label, slug);
+  }
+
+  function isolatedAppUrl(slug: string) {
+    return `${settings.appScheme}://${appHostPrefix}${hostLabel(slug)}${appHostSuffix}${appPortSuffix}/`;
+  }
+
+  function shareAppUrl(slug: string) {
+    return settings.shareUrl ? new URL(`/${slug}`, settings.shareUrl).href : isolatedAppUrl(slug);
+  }
+
+  function publicApp(slug: string) {
+    if (!validSlug.test(slug)) return null;
+    const row = bySlug.get(slug) as Row | undefined;
+    return row?.enabled === 1 ? { name: row.name, url: isolatedAppUrl(slug) } : null;
+  }
 
   function app(slug: string): Row {
     const row = bySlug.get(slug) as Row | undefined;
@@ -143,6 +163,16 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     return row;
   }
 
+  async function icon(slug: string) {
+    const row = app(slug);
+    const cached = iconCache.get(row.active);
+    if (cached) return cached;
+    const found = findHostedIcon(join(revisions, row.active, row.root), row.entry);
+    if (iconCache.size >= iconCacheLimit) iconCache.delete(iconCache.keys().next().value!);
+    iconCache.set(row.active, found);
+    return found;
+  }
+
   function present(actor: Actor, row: Row): App {
     const isOwner = actor.id === row.owner_id;
     return {
@@ -150,7 +180,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
       name: row.name,
       owner: row.owner_name,
       owned: isOwner,
-      url: `${appOrigin(row.slug)}/`,
+      url: shareAppUrl(row.slug),
       enabled: row.enabled === 1,
       revision: row.number,
       canRollback: isOwner && row.previous !== null,
@@ -272,7 +302,8 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
         }
         if (stored.receipt) {
           if (stored.request_key !== requestKey) throw problem(409, 'This upload has already been published.');
-          return JSON.parse(stored.receipt) as App;
+          const receipt = JSON.parse(stored.receipt) as App;
+          return { ...receipt, url: shareAppUrl(receipt.slug) };
         }
         const pages = JSON.parse(stored.pages) as LaunchPage[];
         const page = entry === undefined && pages.length === 1 ? pages[0] : pages.find(candidate => candidate.path === entry);
@@ -286,7 +317,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
         if (!name || name.length > 120) throw problem(400, 'Enter an app name of up to 120 characters.');
         const slug = previous?.slug ?? options.slug ?? name.toLowerCase().normalize('NFKD').replace(/\p{Mark}/gu, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 55).replace(/-$/, '');
         if (!validSlug.test(slug)) throw problem(400, 'Enter a slug using letters a–z, digits, and hyphens.');
-        if (!previous && db.prepare('SELECT 1 FROM webcat_reserved_slugs WHERE slug = ?').get(slug)) {
+        if (!previous && (reservedSlug.get(slug) || longHostSlugs.has(hostLabel(slug)))) {
           throw problem(409, 'This app hostname has already been used. Choose a different slug.');
         }
 
@@ -312,7 +343,10 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
           .run(requestKey, JSON.stringify(result), uploadId);
         return result;
       });
-      if (moved) void removeDirectory(stageDirectory);
+      if (moved) {
+        if (result.slug.length > maxShortSlugLength) longHostSlugs.set(hostLabel(result.slug), result.slug);
+        void removeDirectory(stageDirectory);
+      }
       return result;
     } catch (error) {
       if (moved) renameSync(destination, source);
@@ -348,11 +382,14 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     response.set({ 'X-Content-Type-Options': 'nosniff', 'Origin-Agent-Cluster': '?1', 'Cache-Control': 'no-store' });
     const provided = request.get('Host')?.toLowerCase() ?? '';
     const host = provided.replace(/:\d+$/, '');
-    const suffix = `.${appDomain}`;
-    const slug = host.endsWith(suffix) ? host.slice(0, -suffix.length) : '';
-    const row = validSlug.test(slug) ? bySlug.get(slug) as Row | undefined : undefined;
+    const label = host.startsWith(appHostPrefix) && host.endsWith(appHostSuffix)
+      ? host.slice(appHostPrefix.length, -appHostSuffix.length)
+      : '';
+    const slug = longHostSlugs.get(label) ?? (label.length <= maxShortSlugLength && validSlug.test(label) ? label : undefined);
+    const row = slug === undefined ? undefined : bySlug.get(slug) as Row | undefined;
+    if (row) response.locals.activity = { event: 'App request failed', app: row.slug, failuresOnly: true };
     if (!row || row.enabled !== 1) {
-      if (!row && validSlug.test(slug) && db.prepare('SELECT 1 FROM webcat_reserved_slugs WHERE slug = ?').get(slug)) {
+      if (!row && slug !== undefined && reservedSlug.get(slug)) {
         response.set('Clear-Site-Data', '"cache", "storage"');
       }
       response.status(404).type('text/plain').send('Application unavailable');
@@ -398,6 +435,8 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
   return {
     list: (actor: Actor) => (all.all() as Row[]).map(row => present(actor, row)),
     get: (actor: Actor, slug: string) => present(actor, app(slug)),
+    publicApp,
+    icon,
     stage,
     stageHtml,
     publish,
@@ -419,6 +458,9 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
 
 function sendAsset(response: Response, root: string, file: string, revision: string, next: (error?: unknown) => void) {
   const mappedType = mime.lookup(file);
+  if (mappedType === 'text/html' && response.req.method === 'GET') {
+    response.locals.activity = { event: 'Open app', app: response.locals.activity.app };
+  }
   const contentType = extname(file).toLowerCase() === '.webmanifest' ? 'application/manifest+json' : mime.contentType(mappedType || '') || 'application/octet-stream';
   const fileKey = createHash('sha256').update(file).digest('hex').slice(0, 16);
   response.set({ 'Content-Type': contentType, 'Cache-Control': 'no-cache', ETag: `"${revision}-${fileKey}"` });
