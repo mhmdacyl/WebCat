@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#072245">
+  <meta name="referrer" content="no-referrer">
+  <title>WebCat</title>
+  <link rel="icon" href="/logo.png" type="image/png">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main id="gate" class="gate">
+    <div class="gate-brand"><div class="gate-emblem"><img src="/logo.png" alt="WebCat"></div></div>
+    <section class="gate-content" aria-labelledby="gate-title">
+      <div class="gate-inner">
+        <h1 id="gate-title" tabindex="-1">Connecting to WebCat</h1>
+        <p id="gate-description" class="muted"></p>
+        <div id="welcome-actions" class="welcome-actions" hidden>
+          <button type="button" class="welcome-choice" id="start-setup">
+            <span class="welcome-choice-icon" aria-hidden="true">＋</span>
+            <span><strong>Set up new WebCat</strong><small>Create the Owner account.</small></span>
+            <span class="welcome-arrow" aria-hidden="true">→</span>
+          </button>
+          <button type="button" class="welcome-choice" id="start-restore">
+            <span class="welcome-choice-icon" aria-hidden="true">↥</span>
+            <span><strong>Restore from Backup</strong><small>Import a WebCat backup ZIP.</small></span>
+            <span class="welcome-arrow" aria-hidden="true">→</span>
+          </button>
+        </div>
+        <form id="signin" hidden>
+          <fieldset id="signin-fields">
+            <label>Username <input name="username" autocomplete="username" required maxlength="32" autocapitalize="none" spellcheck="false"></label>
+            <label>Password <input type="password" name="password" autocomplete="current-password" required maxlength="128"></label>
+            <label id="setup-key" hidden>Setup key <input type="password" name="setupKey" autocomplete="off" maxlength="256" disabled></label>
+            <button type="submit" id="signin-action" class="button primary">Sign in</button>
+          </fieldset>
+        </form>
+        <form id="first-restore" hidden>
+          <fieldset id="first-restore-fields">
+            <label>Setup key <input type="password" name="setupKey" autocomplete="off" maxlength="256" required></label>
+            <label>WebCat backup ZIP <input type="file" name="file" accept=".zip,application/zip" required></label>
+            <button type="submit" class="button primary">Restore backup</button>
+          </fieldset>
+        </form>
+        <p id="gate-status" class="feedback" role="status"></p>
+        <button id="back-welcome" class="button" type="button" hidden>Back to welcome</button>
+        <button id="retry-session" class="button" type="button" hidden>Try again</button>
+      </div>
+    </section>
+  </main>
+
+  <div class="workspace" id="workspace" hidden>
+    <a href="#content" class="skip-link">Skip to content</a>
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark"><img src="/logo.png" alt=""></span><span>Web<span class="brand-color">Cat</span></span></div>
+      <nav class="navigation" aria-label="Main navigation">
+        <button type="button" data-view="apps" aria-current="page"><span class="nav-icon icon-apps" aria-hidden="true"></span>Apps</button>
+        <button type="button" data-view="connections"><span class="nav-icon icon-links" aria-hidden="true"></span>Connections</button>
+        <button type="button" data-view="users" id="user-nav" hidden><span class="nav-icon icon-users" aria-hidden="true"></span>Users</button>
+        <button type="button" data-view="backup" id="backup-nav" hidden><span class="nav-icon icon-backup" aria-hidden="true"></span>Backup</button>
+        <button type="button" data-view="account"><span class="nav-icon icon-account" aria-hidden="true"></span>Account</button>
+      </nav>
+      <div class="identity">
+        <span class="avatar" id="avatar" aria-hidden="true"></span>
+        <div><strong id="identity-name"></strong><small id="identity-role"></small></div>
+        <button id="sign-out" type="button" class="sign-out">Sign out</button>
+      </div>
+    </aside>
+
+    <main class="content" id="content" tabindex="-1">
+      <div class="toast" id="toast" role="status" hidden></div>
+
+      <section id="view-apps" class="view" aria-labelledby="apps-title">
+        <header class="section-header">
+          <div><h1 id="apps-title">Applications</h1><p class="muted">Deploy and manage your hosted web apps.</p></div>
+          <button id="deploy" class="button primary" type="button"><span aria-hidden="true">＋</span> Deploy app</button>
+        </header>
+        <div class="toolbar" id="app-toolbar" hidden>
+          <div class="filters" aria-label="Filter applications">
+            <button type="button" data-filter="all" aria-pressed="true">All apps</button>
+            <button type="button" data-filter="mine" aria-pressed="false">My apps</button>
+          </div>
+          <label class="search"><span class="sr-only">Search applications</span><input type="search" id="app-search" placeholder="Search applications" autocomplete="off"></label>
+        </div>
+        <p id="app-status" class="feedback" role="status"></p>
+        <div id="app-list" class="app-grid"></div>
+        <div class="empty" id="app-empty" hidden>
+          <span class="empty-icon icon-apps" aria-hidden="true"></span>
+          <h2 id="app-empty-title">No apps deployed</h2>
+          <p id="app-empty-message" class="muted">Upload an HTML file, a ZIP archive, or a built folder.</p>
+          <button id="empty-deploy" class="button" type="button">Deploy your first app</button>
+        </div>
+      </section>
+
+      <section id="view-connections" class="view" aria-labelledby="connections-title" hidden>
+        <header class="section-header">
+          <div><h1 id="connections-title">Connections</h1><p class="muted">Deploy apps from Codex, Claude, and ChatGPT.</p></div>
+        </header>
+        <div id="connection-status" class="feedback" role="status"></div>
+        <div id="connection-content" class="stack" hidden>
+          <section class="panel" aria-labelledby="endpoint-title">
+            <h2 id="endpoint-title">MCP endpoint</h2>
+            <div class="copy-row"><code id="mcp-url"></code><button class="button" type="button" id="copy-endpoint">Copy URL</button></div>
+          </section>
+          <div class="pairs">
+            <section class="panel stack" aria-labelledby="tokens-title">
+              <div><h2 id="tokens-title">Codex and Claude</h2><p class="muted">Create a separate bearer token for each client.</p></div>
+              <form id="token-form" class="inline-form">
+                <label><span class="sr-only">Token name</span><input type="text" name="name" placeholder="Token name" required maxlength="80"></label>
+                <button type="submit" class="button primary">Create token</button>
+              </form>
+              <div id="token-artifact" class="secret" hidden></div>
+              <ul id="token-list" class="rows" aria-label="Active tokens"></ul>
+              <p id="token-empty" class="muted">No active tokens.</p>
+            </section>
+            <section class="panel stack" aria-labelledby="oauth-title">
+              <div><h2 id="oauth-title">ChatGPT</h2><p class="muted" id="oauth-help"></p></div>
+              <div class="copy-row" id="oauth-client-row" hidden><code id="oauth-client-id"></code><button class="button" type="button" id="copy-client">Copy client ID</button></div>
+              <div><button type="button" class="button primary" id="pair-chatgpt">Create pairing code</button></div>
+              <div id="oauth-artifact" class="secret" hidden></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-users" class="view" aria-labelledby="users-title" hidden>
+        <header class="section-header">
+          <div><h1 id="users-title">Users</h1><p class="muted">Manage access to WebCat.</p></div>
+          <button type="button" class="button primary" id="add-user"><span aria-hidden="true">＋</span> Add user</button>
+        </header>
+        <p id="user-status" class="feedback" role="status"></p>
+        <section class="panel" aria-label="WebCat users"><ul id="user-list" class="rows"></ul></section>
+      </section>
+
+      <section id="view-backup" class="view" aria-labelledby="backup-title" hidden>
+        <header class="section-header"><div><h1 id="backup-title">Backup</h1><p class="muted">Save a copy of your accounts, apps, and revisions.</p></div></header>
+        <div class="pairs">
+          <section class="panel stack" aria-labelledby="export-title">
+            <div><h2 id="export-title">Export backup</h2><p class="muted">Download a ZIP and keep it somewhere private.</p></div>
+            <div><a href="/api/backup" class="button primary">Download backup ZIP</a></div>
+          </section>
+          <section class="panel stack" aria-labelledby="restore-title">
+            <div><h2 id="restore-title">Restore backup</h2><p class="muted">Replace this server’s accounts and apps with a saved backup.</p></div>
+            <div><button type="button" class="button danger" id="restore-existing">Choose backup ZIP</button></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="view-account" class="view" aria-labelledby="account-title" hidden>
+        <header class="section-header"><div><h1 id="account-title">Account</h1><p id="account-name" class="muted"></p></div></header>
+        <section class="panel account-panel" aria-labelledby="password-title">
+          <h2 id="password-title">Change password</h2>
+          <form id="password-form">
+            <fieldset id="password-fields">
+              <label>Current password <input name="currentPassword" type="password" autocomplete="current-password" required maxlength="128"></label>
+              <label>New password <input name="newPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></label>
+              <label>Confirm new password <input name="confirmPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128"></label>
+              <p id="password-status" class="feedback" role="status"></p>
+              <button type="submit" class="button primary">Change password</button>
+            </fieldset>
+          </form>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form id="dialog-form">
+      <header class="dialog-header"><h2 id="dialog-title"></h2><button type="button" id="dialog-close" class="button icon-button" aria-label="Close dialog">×</button></header>
+      <fieldset id="dialog-fields" class="dialog-fields"></fieldset>
+      <p id="dialog-status" class="feedback" role="status"></p>
+      <footer class="dialog-footer"><button type="button" class="button" id="dialog-cancel">Cancel</button><button type="submit" class="button primary" id="dialog-confirm"></button></footer>
+    </form>
+  </dialog>
+</body>
+</html>
