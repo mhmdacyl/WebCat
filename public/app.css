@@ -78,6 +78,39 @@ input[type=file]::file-selector-button {
   cursor: pointer;
 }
 
+.password-field { position: relative; width: 100%; min-width: 0; }
+.password-field input { min-height: 44px; padding-inline-end: 48px; }
+.password-field input::-ms-reveal { display: none; }
+.password-toggle {
+  position: absolute;
+  inset-inline-end: 0;
+  inset-block-end: 0;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+}
+.password-toggle:hover { background: #ffffff0d; color: var(--gold-hover); }
+.password-toggle:focus-visible { outline-offset: -4px; }
+.password-eye { position: relative; width: 18px; height: 18px; }
+.password-eye::before, .password-eye::after { position: absolute; content: ""; }
+.password-eye::before { inset: 2px; border: 1.5px solid currentColor; border-radius: 75% 15%; transform: rotate(45deg); }
+.password-eye::after { inset: 6px; border: 1.5px solid currentColor; border-radius: 50%; }
+.password-toggle[data-revealed=true] .password-eye span {
+  position: absolute;
+  z-index: 1;
+  inset: 8px -1px auto;
+  height: 1.5px;
+  background: currentColor;
+  box-shadow: 0 0 0 1px var(--navy);
+  transform: rotate(45deg);
+}
+
 .muted { color: var(--muted); }
 .sr-only {
   position: absolute;
@@ -242,7 +275,7 @@ input[type=file]::file-selector-button {
 .gate-inner > .muted { margin: 14px 0 30px; font-size: 1rem; }
 .gate-inner > .muted:empty { margin-bottom: 17px; }
 .gate-inner form fieldset { display: grid; gap: 16px; }
-.gate-inner form button { justify-self: start; min-height: 45px; margin-top: 4px; }
+.gate-inner form .button { justify-self: start; min-height: 45px; margin-top: 4px; }
 .gate-inner .feedback { margin-top: 12px; }
 #back-welcome { margin-top: 14px; }
 .gate-help { display: none; margin-top: 23px; font-size: .88rem; }

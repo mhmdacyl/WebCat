@@ -116,19 +116,33 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   await start();
   assert.equal((await requestAtPort(adminPort, '192.168.1.7', '/', { Host: '192.168.1.7:8787' })).status, 404);
 
-  await t.test('the dashboard serves install metadata and correctly sized PNGs before sign-in', async () => {
-    const page = await fetch(admin);
-    assert.equal(page.status, 200);
-    const directives = page.headers.get('content-security-policy').split(';').map(directive => directive.trim());
-    assert.ok(directives.includes("manifest-src 'self'"));
-    const nodes = [parse(await page.text())];
-    for (const node of nodes) nodes.push(...(node.childNodes ?? []));
-    const links = nodes.filter(node => node.tagName === 'link')
-      .map(node => Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])));
-    assert.equal(links.find(link => link.rel === 'manifest')?.href, '/webcat.webmanifest');
-    const touchIcon = links.find(link => link.rel === 'apple-touch-icon');
-    assert.equal(touchIcon?.href, '/webcat-icon-180.png');
-    assert.equal(touchIcon?.sizes, '180x180');
+  await t.test('the dashboard serves install and share metadata and PNGs before sign-in', async () => {
+    for (const path of ['/', '/index.html']) {
+      const page = await fetch(`${admin}${path}`, { headers: {
+        'X-Forwarded-Host': 'unrelated.example.test', 'X-Forwarded-Proto': 'https',
+      } });
+      assert.equal(page.status, 200);
+      const directives = page.headers.get('content-security-policy').split(';').map(directive => directive.trim());
+      assert.ok(directives.includes("manifest-src 'self'"));
+      const nodes = [parse(await page.text())];
+      for (const node of nodes) nodes.push(...(node.childNodes ?? []));
+      const tags = nodes.filter(node => node.tagName === 'link' || node.tagName === 'meta')
+        .map(node => Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])));
+      assert.equal(tags.find(tag => tag.rel === 'manifest')?.href, '/webcat.webmanifest');
+      const touchIcon = tags.find(tag => tag.rel === 'apple-touch-icon');
+      assert.equal(touchIcon?.href, '/webcat-icon-180.png');
+      assert.equal(touchIcon?.sizes, '180x180');
+      for (const [property, expected] of Object.entries({
+        'og:title': 'WebCat',
+        'og:image': `${admin}/webcat-icon-512.png`,
+        'og:url': `${admin}/`,
+        'og:image:width': '512',
+        'og:image:height': '512',
+      })) {
+        assert.deepEqual(tags.filter(tag => tag.property === property).map(tag => tag.content), [expected], property);
+      }
+      assert.ok(tags.find(tag => tag.property === 'og:description')?.content?.trim());
+    }
 
     const manifestResponse = await fetch(`${admin}/webcat.webmanifest`);
     assert.equal(manifestResponse.status, 200);

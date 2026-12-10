@@ -113,6 +113,7 @@ if (oauthSecret && (oauthSecret.length < 24 || new URL(oauthRedirect).protocol !
   throw new Error('ChatGPT OAuth requires a secret of at least 24 characters and an HTTPS redirect URI.');
 }
 
+const dashboardHtml = readFileSync(join(publicDir, 'index.html'), 'utf8').replaceAll('{{adminOrigin}}', adminUrl.origin);
 const storage = createStorage(dataRoot);
 const bind = configuration.WEBCAT_BIND_ADDRESS || '127.0.0.1';
 const setupDigest = createHash('sha256').update(setupKey).digest();
@@ -234,7 +235,8 @@ function startWebcat(instance: string | null) {
   });
   admin.use('/api', (_req, res) => { res.status(404).json({ error: 'This WebCat operation was not found.' }); });
   admin.get('/logo.png', (_req, res) => { res.sendFile(join(root, 'WebCat Globe Orbit Logo.png')); });
-  admin.use(express.static(publicDir, { dotfiles: 'deny', index: 'index.html' }));
+  admin.get(['/', '/index.html'], (_req, res) => { res.set('Cache-Control', 'no-cache').type('html').send(dashboardHtml); });
+  admin.use(express.static(publicDir, { dotfiles: 'deny', index: false }));
   admin.use(handleError);
 
   const apps = express();

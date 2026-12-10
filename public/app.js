@@ -41,6 +41,55 @@ function input(type, properties) {
   return Object.assign(element('input'), { type, ...properties });
 }
 
+function setPasswordVisibility(wrapper, visible) {
+  const password = wrapper.querySelector('input');
+  const toggle = wrapper.querySelector('button');
+  const retainCaret = document.activeElement === password;
+  const { selectionStart, selectionEnd, selectionDirection } = password;
+  password.type = visible ? 'text' : 'password';
+  if (retainCaret) password.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  const name = `${visible ? 'Hide' : 'Show'} ${wrapper.querySelector('label').textContent.trim().toLowerCase()}`;
+  toggle.setAttribute('aria-label', name);
+  toggle.title = name;
+  toggle.dataset.revealed = String(visible);
+}
+
+function passwordField(label) {
+  const password = label.querySelector('input');
+  password.spellcheck = false;
+  password.autocapitalize = 'none';
+  password.setAttribute('autocorrect', 'off');
+
+  const wrapper = element('div', undefined, 'password-field');
+  if (label.id) {
+    wrapper.id = label.id;
+    label.removeAttribute('id');
+  }
+  wrapper.hidden = label.hidden;
+  label.hidden = false;
+  label.replaceWith(wrapper);
+
+  const eye = element('span', undefined, 'password-eye');
+  eye.setAttribute('aria-hidden', 'true');
+  eye.append(element('span'));
+  const toggle = element('button', undefined, 'password-toggle');
+  toggle.type = 'button';
+  toggle.append(eye);
+  toggle.addEventListener('pointerdown', (event) => {
+    if (document.activeElement === password) event.preventDefault();
+  });
+  toggle.addEventListener('click', () => setPasswordVisibility(wrapper, password.type === 'password'));
+  wrapper.append(label, toggle);
+  setPasswordVisibility(wrapper, false);
+  return wrapper;
+}
+
+function maskPasswordFields(container) {
+  for (const password of container.querySelectorAll('.password-field input[type=text]')) {
+    setPasswordVisibility(password.closest('.password-field'), false);
+  }
+}
+
 function feedback(node, message = '', kind = '') {
   node.textContent = message;
   node.classList.toggle('error', kind === 'error');
@@ -186,6 +235,7 @@ async function loadSession() {
 function navigate(target) {
   if ((target === 'users' || target === 'backup') && user.role !== 'owner') return;
   if (target !== 'connections') clearSecrets();
+  if (activeView === 'account' && target !== 'account') maskPasswordFields(byId('password-form'));
   activeView = target;
   byId('app-tools').hidden = target !== 'apps';
   views.forEach((section) => { section.hidden = section.id !== `view-${target}`; });
@@ -549,8 +599,8 @@ async function loadUsers() {
 
 function addUser() {
   const username = input('text', { required: true, autoComplete: 'off', minLength: 3, maxLength: 32, autoCapitalize: 'off', spellcheck: false });
-  const password = input('password', { required: true, autoComplete: 'new-password', minLength: 12, maxLength: 128 });
-  openDialog('Add user', [field('Username', username), field('Initial password', password)], 'Add user', async () => {
+  const password = input('password', { required: true, autocomplete: 'new-password', minLength: 12, maxLength: 128 });
+  openDialog('Add user', [field('Username', username), passwordField(field('Initial password', password))], 'Add user', async () => {
     await request('/users', 'POST', { username: username.value, password: password.value });
     notify(`Added ${username.value.trim()}.`);
     void loadUsers();
@@ -736,6 +786,15 @@ byId('copy-endpoint').addEventListener('click', () => void copy(byId('mcp-url'),
 byId('copy-client').addEventListener('click', () => void copy(byId('oauth-client-id'), 'client ID'));
 for (const id of ['dialog-close', 'dialog-cancel']) byId(id).addEventListener('click', () => dialog.close());
 dialog.addEventListener('cancel', (event) => { if (dialogBusy) event.preventDefault(); });
+dialog.addEventListener('close', () => {
+  if (dialog.open) return;
+  for (const wrapper of dialog.querySelectorAll('.password-field')) {
+    wrapper.querySelector('input').value = '';
+    setPasswordVisibility(wrapper, false);
+  }
+});
+for (const password of document.querySelectorAll('input[type=password]')) passwordField(password.closest('label'));
+document.addEventListener('reset', (event) => maskPasswordFields(event.target));
 
 byId('dialog-form').addEventListener('submit', async (event) => {
   event.preventDefault();
