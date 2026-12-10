@@ -75,6 +75,10 @@ The setup key unlocks first-time setup. Keep it private. Once the Owner account 
    - **Set up new WebCat.** Enter a username, a password of at least 12 characters, and the **Setup key**. Select **Create Owner account** to open the dashboard. To add other people, open **Users**.
    - **Restore from Backup.** Enter the setup key for this installation, select your exported WebCat backup ZIP, and click **Restore backup**. Wait for WebCat to restart, then sign in with an account from the backup.
 
+### Add WebCat to the iPhone Home Screen
+
+Open your HTTPS dashboard in Safari, then choose **Share → Add to Home Screen**. Turn on **Open as Web App** when offered and tap **Add**. The gold WebCat icon opens the dashboard in a standalone window. If you already added the dashboard, remove the old Home Screen icon and add it again to see the new artwork. [Apple’s iPhone guide](https://support.apple.com/en-az/guide/iphone/iphea86e5236/26/ios/26)
+
 ### User access
 
 The Owner adds and removes members under **Users**. Members sign in with the password assigned to them and can change it under **Account**. Removing a user revokes their sessions and connections. Their apps stay live until the Owner removes them.

@@ -116,6 +116,41 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   await start();
   assert.equal((await requestAtPort(adminPort, '192.168.1.7', '/', { Host: '192.168.1.7:8787' })).status, 404);
 
+  await t.test('the dashboard serves install metadata and correctly sized PNGs before sign-in', async () => {
+    const page = await fetch(admin);
+    assert.equal(page.status, 200);
+    const directives = page.headers.get('content-security-policy').split(';').map(directive => directive.trim());
+    assert.ok(directives.includes("manifest-src 'self'"));
+    const nodes = [parse(await page.text())];
+    for (const node of nodes) nodes.push(...(node.childNodes ?? []));
+    const links = nodes.filter(node => node.tagName === 'link')
+      .map(node => Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])));
+    assert.equal(links.find(link => link.rel === 'manifest')?.href, '/webcat.webmanifest');
+    const touchIcon = links.find(link => link.rel === 'apple-touch-icon');
+    assert.equal(touchIcon?.href, '/webcat-icon-180.png');
+    assert.equal(touchIcon?.sizes, '180x180');
+
+    const manifestResponse = await fetch(`${admin}/webcat.webmanifest`);
+    assert.equal(manifestResponse.status, 200);
+    assert.match(manifestResponse.headers.get('content-type'), /^application\/manifest\+json\b/);
+    const { id, start_url, scope, display, icons } = await manifestResponse.json();
+    assert.deepEqual({ id, start_url, scope, display }, { id: '/', start_url: '/', scope: '/', display: 'standalone' });
+    for (const size of [192, 512]) {
+      assert.ok(icons.some(icon => icon.src === `/webcat-icon-${size}.png` && icon.sizes === `${size}x${size}`));
+    }
+    const signature = Buffer.from('89504e470d0a1a0a', 'hex');
+    for (const size of [180, 192, 512]) {
+      const iconResponse = await fetch(`${admin}/webcat-icon-${size}.png`);
+      assert.equal(iconResponse.status, 200);
+      assert.match(iconResponse.headers.get('content-type'), /^image\/png\b/);
+      const png = Buffer.from(await iconResponse.arrayBuffer());
+      assert.deepEqual(png.subarray(0, 8), signature);
+      assert.equal(png.toString('ascii', 12, 16), 'IHDR');
+      assert.equal(png.readUInt32BE(16), size);
+      assert.equal(png.readUInt32BE(20), size);
+    }
+  });
+
   function api(path, { method = 'GET', cookie, body } = {}) {
     const headers = { Origin: admin, 'X-WebCat-Request': '1' };
     if (cookie) headers.Cookie = cookie;
