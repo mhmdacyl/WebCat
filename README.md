@@ -12,6 +12,15 @@ docker pull "<WEBCAT_IMAGE_REFERENCE>"
 
 **Unraid** — Create the persistent directory with `install -d -o 99 -g 100 -m 750 /mnt/user/appdata/webcat`. Save `templates/webcat.xml` to `/boot/config/plugins/dockerMan/templates-user/my-webcat.xml`. Select WebCat from **Docker → Add Container**, set the setup key and optional ChatGPT client secret, then apply the template. The template runs as UID 99 and GID 100. Unraid container configuration
 
+### Direct dashboard access on a trusted LAN
+
+Set `WEBCAT_ADMIN_LAN_URL` to your Docker host's private IPv4 URL, for example `<LAN_DASHBOARD_ADDRESS>`. HTTP carries dashboard logins and session cookies without encryption. Keep this port private and use HTTPS for access outside your trusted LAN.
+
+- **Docker Compose** — Set `WEBCAT_ADMIN_PUBLISH_ADDRESS=<SERVER_LAN_IP>` in `.env` to bind the dashboard port to that LAN interface.
+- **Unraid** — Set **LAN dashboard URL** and add `-p <SERVER_LAN_IP>:8787:8787/tcp` to **Extra Parameters** in Advanced View. Replace any dashboard port mapping that publishes port `8787` on every interface. Keep the loopback binding if a local proxy uses it.
+
+Apply the configuration and open the LAN URL from your browser.
+
 ### DNS and HTTPS proxy
 
 | Hostname | Container port | Access |

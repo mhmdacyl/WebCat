@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { crc32 } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -59,15 +60,15 @@ function zip(files) {
   return new Blob([...local, ...central, footer], { type: 'application/zip' });
 }
 
-function staticRequest(port, host, path, headers = {}) {
+function requestAtPort(port, host, path, headers = {}, method = 'GET', body) {
   return new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port, path, headers: { Host: `${host}:${port}`, ...headers } }, res => {
+    const req = request({ host: '127.0.0.1', port, path, method, headers: { Host: `${host}:${port}`, ...headers } }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
     });
     req.on('error', reject);
-    req.end();
+    req.end(body);
   });
 }
 
@@ -88,7 +89,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     service = spawn(process.execPath, ['dist/main.js'], { env: {
       ...process.env, WEBCAT_BIND_ADDRESS: '127.0.0.1', WEBCAT_DATA_DIR: dataDir,
       WEBCAT_ADMIN_PORT: String(adminPort), WEBCAT_APPS_PORT: String(appsPort), WEBCAT_MCP_PORT: String(mcpPort),
-      WEBCAT_ADMIN_URL: admin, WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_APPS_DOMAIN: 'apps.localhost',
+      WEBCAT_ADMIN_URL: admin, WEBCAT_ADMIN_LAN_URL: '', WEBCAT_MCP_URL: mcpUrl.href, WEBCAT_APPS_DOMAIN: 'apps.localhost',
       WEBCAT_SETUP_KEY: setupKey, WEBCAT_OAUTH_CLIENT_SECRET: oauthSecret, WEBCAT_OAUTH_REDIRECT_URI: callback,
     } });
     for (const stream of [service.stdout, service.stderr]) stream.on('data', chunk => { logs += chunk.toString(); });
@@ -111,6 +112,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     await Promise.all([dir, freshDir].map(item => rm(item, { recursive: true, force: true })));
   });
   await start();
+  assert.equal((await requestAtPort(adminPort, '192.168.50.10', '/', { Host: '192.168.50.10:8787' })).status, 404);
 
   function api(path, { method = 'GET', cookie, body } = {}) {
     const headers = { Origin: admin, 'X-WebCat-Request': '1' };
@@ -160,11 +162,11 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   assert.equal(published.isError, undefined, JSON.stringify(published));
   assert.equal(published.structuredContent.result.name, 'WebCat PWA');
   const host = 'example-pwa.apps.localhost';
-  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
-  assert.match((await staticRequest(appsPort, host, '/manifest.webmanifest')).headers['content-type'], /manifest\+json/);
-  assert.equal((await staticRequest(appsPort, host, '/missing.js')).status, 404);
-  assert.match((await staticRequest(appsPort, host, '/client/route', { Accept: 'text/html' })).text, /Original PWA/);
-  assert.equal((await staticRequest(appsPort, 'unknown.apps.localhost', '/')).status, 404);
+  assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
+  assert.match((await requestAtPort(appsPort, host, '/manifest.webmanifest')).headers['content-type'], /manifest\+json/);
+  assert.equal((await requestAtPort(appsPort, host, '/missing.js')).status, 404);
+  assert.match((await requestAtPort(appsPort, host, '/client/route', { Accept: 'text/html' })).text, /Original PWA/);
+  assert.equal((await requestAtPort(appsPort, 'unknown.apps.localhost', '/')).status, 404);
   assert.equal((await fetch(`${mcpOrigin}/api/users`)).status, 404);
 
   const ownerView = await json(await api('/apps', { cookie: ownerCookie }), 200);
@@ -174,9 +176,9 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   assert.equal((await api('/apps/example-pwa/state', { method: 'POST', cookie: ownerCookie, body: { enabled: false } })).status, 403);
   const updated = await client.callTool({ name: 'update_app', arguments: { slug: 'example-pwa', html: '<h1>New version</h1>', expectedRevision: 1 } });
   assert.equal(updated.isError, undefined, JSON.stringify(updated));
-  assert.match((await staticRequest(appsPort, host, '/')).text, /New version/);
+  assert.match((await requestAtPort(appsPort, host, '/')).text, /New version/);
   await json(await api('/apps/example-pwa/rollback', { method: 'POST', cookie: memberCookie }), 200);
-  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+  assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
 
   const oauthMetadata = await json(await fetch(`${mcpOrigin}/.well-known/oauth-authorization-server`), 200);
   assert.equal(oauthMetadata.issuer, `${mcpOrigin}/`);
@@ -203,7 +205,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
 
   await stop();
   await start();
-  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+  assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
 
   assert.equal((await api('/backup', { cookie: memberCookie })).status, 403);
   const download = await api('/backup', { cookie: ownerCookie });
@@ -212,7 +214,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   const archive = await download.blob();
   assert.ok(archive.size > 100);
   assert.equal((await api('/apps/example-pwa/state', { method: 'POST', cookie: memberCookie, body: { enabled: false } })).status, 200);
-  assert.equal((await staticRequest(appsPort, host, '/')).status, 404);
+  assert.equal((await requestAtPort(appsPort, host, '/')).status, 404);
 
   const restore = new FormData();
   restore.append('confirm', 'RESTORE');
@@ -225,22 +227,22 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
       try {
         const status = await api('/session', { cookie: ownerCookie });
         const session = await status.json();
-        if (!session.setupRequired && !session.user && (await staticRequest(appsPort, host, '/')).status === 200) return;
+        if (!session.setupRequired && !session.user && (await requestAtPort(appsPort, host, '/')).status === 200) return;
       } catch { /* The listeners briefly close during restore. */ }
       await delay(40);
     }
     assert.fail(`WebCat did not apply the backup\n${logs}`);
   }
   await waitForRestore();
-  assert.match((await staticRequest(appsPort, host, '/')).text, /Original PWA/);
+  assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
   const ownerLogin = await api('/login', { method: 'POST', body: { username: 'webcat-owner', password } });
   ownerCookie = ownerLogin.headers.get('set-cookie').split(';', 1)[0];
   assert.equal((await json(ownerLogin, 200)).user.role, 'owner');
   assert.equal((await api(`/users/${member.user.id}`, { method: 'DELETE', cookie: ownerCookie })).status, 204);
   assert.equal((await oauthClient.callTool({ name: 'list_apps' })).isError, true);
-  assert.equal((await staticRequest(appsPort, host, '/')).status, 200);
+  assert.equal((await requestAtPort(appsPort, host, '/')).status, 200);
   assert.equal((await api('/apps/example-pwa', { method: 'DELETE', cookie: ownerCookie })).status, 204);
-  assert.equal((await staticRequest(appsPort, host, '/')).status, 404);
+  assert.equal((await requestAtPort(appsPort, host, '/')).status, 404);
 
   await stop();
   await start(freshDir);
@@ -252,4 +254,87 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   await waitForRestore();
   const restoredLogin = await api('/login', { method: 'POST', body: { username: 'webcat-member', password } });
   assert.equal((await json(restoredLogin, 200)).user.role, 'member');
+});
+
+test('the optional LAN dashboard uses its own origin and host-only cookie', { timeout: 15_000 }, async t => {
+  const [adminPort, appsPort, mcpPort] = await Promise.all([freePort(), freePort(), freePort()]);
+  const primary = new URL('https://webcat.example.test');
+  const lan = new URL('http://192.168.50.10:8787');
+  const dir = await mkdtemp(join(tmpdir(), 'webcat-lan-'));
+  const setupKey = randomBytes(24).toString('hex');
+  const user = { username: 'lan-owner', password: 'sample password for LAN test' };
+  const service = spawn(process.execPath, ['dist/main.js'], { env: {
+    ...process.env, WEBCAT_BIND_ADDRESS: '127.0.0.1', WEBCAT_DATA_DIR: dir,
+    WEBCAT_ADMIN_PORT: String(adminPort), WEBCAT_APPS_PORT: String(appsPort), WEBCAT_MCP_PORT: String(mcpPort),
+    WEBCAT_SETUP_KEY: setupKey, WEBCAT_SETUP_KEY_FILE: '', WEBCAT_ADMIN_URL: primary.origin,
+    WEBCAT_ADMIN_LAN_URL: lan.origin, WEBCAT_MCP_URL: `http://127.0.0.1:${mcpPort}/mcp`, WEBCAT_APPS_DOMAIN: 'apps.localhost',
+  } });
+  const exited = once(service, 'exit');
+  let logs = '';
+  for (const stream of [service.stdout, service.stderr]) stream.on('data', chunk => { logs += chunk.toString(); });
+  t.after(async () => {
+    if (service.exitCode === null && service.signalCode === null) service.kill();
+    await exited;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function dashboard(url, path, { body, method = body ? 'POST' : 'GET', origin = url.origin, headers = {} } = {}) {
+    return requestAtPort(adminPort, url.hostname, path, {
+      Host: url.host, Origin: origin, 'X-WebCat-Request': '1', 'Content-Type': 'application/json', ...headers,
+    }, method, body && JSON.stringify(body));
+  }
+
+  let ready = false;
+  for (let attempt = 0; attempt < 100 && service.exitCode === null; attempt += 1) {
+    try { ready = (await dashboard(primary, '/healthz')).status === 200; } catch { /* Wait for the listener. */ }
+    if (ready) break;
+    await delay(30);
+  }
+  assert.ok(ready, logs);
+
+  assert.match((await dashboard(primary, '/')).text, /WebCat/);
+  assert.match((await dashboard(lan, '/')).text, /WebCat/);
+  assert.equal((await dashboard(new URL('http://192.168.50.10:8788'), '/')).status, 404);
+  assert.equal((await dashboard(new URL('http://192.168.1.99:8787'), '/', {
+    headers: { 'X-Forwarded-Host': lan.host },
+  })).status, 404);
+
+  const setup = { ...user, setupKey };
+  assert.equal((await dashboard(lan, '/api/setup', { body: setup, origin: primary.origin })).status, 403);
+  assert.equal((await dashboard(lan, '/api/setup', { body: setup, headers: { 'X-WebCat-Request': '0' } })).status, 403);
+  const created = await dashboard(lan, '/api/setup', { body: setup });
+  assert.equal(created.status, 201, created.text);
+  const [lanCookie] = created.headers['set-cookie'];
+  assert.match(lanCookie, /^webcat_session=/);
+  assert.match(lanCookie, /; HttpOnly\b/);
+  assert.doesNotMatch(lanCookie, /; (?:Secure\b|Domain=)/i);
+  const lanHeaders = { Cookie: lanCookie.split(';', 1)[0] };
+  assert.equal(JSON.parse((await dashboard(lan, '/api/session', { headers: lanHeaders })).text).user.username, user.username);
+  assert.equal(JSON.parse((await dashboard(primary, '/api/session', { headers: lanHeaders })).text).user, null);
+  assert.equal((await dashboard(primary, '/api/users', {
+    headers: { Cookie: `__Host-${lanHeaders.Cookie}` },
+  })).status, 401);
+
+  assert.equal((await dashboard(primary, '/api/login', { body: user, origin: lan.origin })).status, 403);
+  const login = await dashboard(primary, '/api/login', { body: user });
+  assert.equal(login.status, 200, login.text);
+  const [primaryCookie] = login.headers['set-cookie'];
+  assert.match(primaryCookie, /^__Host-webcat_session=/);
+  assert.match(primaryCookie, /; Secure\b/);
+  assert.doesNotMatch(primaryCookie, /; Domain=/i);
+  const primaryHeaders = { Cookie: primaryCookie.split(';', 1)[0] };
+  assert.equal((await dashboard(primary, '/api/users', { headers: primaryHeaders })).status, 200);
+  assert.equal((await dashboard(lan, '/api/users', { headers: primaryHeaders })).status, 401);
+  assert.equal((await dashboard(lan, '/api/users', {
+    headers: { Cookie: primaryHeaders.Cookie.slice('__Host-'.length) },
+  })).status, 401);
+});
+
+test('the optional LAN dashboard rejects public IPs and paths at startup', async () => {
+  const run = promisify(execFile);
+  for (const candidate of ['http://8.8.8.8:8787', 'http://192.168.50.10:8787/path']) {
+    await assert.rejects(run(process.execPath, ['dist/main.js'], { timeout: 5000, env: {
+      ...process.env, WEBCAT_ADMIN_URL: 'https://webcat.example.test', WEBCAT_ADMIN_LAN_URL: candidate,
+    } }), error => error.code === 1 && /WEBCAT_ADMIN_LAN_URL/.test(error.stderr));
+  }
 });
