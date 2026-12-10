@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -112,6 +112,68 @@ test('publishes a built ZIP from its output root with web asset types and naviga
   assert.equal((await asset('archive', '/settings', { Accept: 'text/html', 'Sec-Fetch-Mode': 'cors' })).status, 404);
   assert.equal((await asset('archive', '/missing.js', { Accept: 'text/html' })).status, 404);
   assert.equal((await asset('outside', '/')).status, 404);
+});
+
+test('preserves hosted icon bytes from manifest and favicon through updates and rollback', async t => {
+  const { deploy, stage } = await fixture(t);
+  const artwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#b53694" d="M0 0h32v32H0z"/></svg>';
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII=', 'base64');
+  const bundle = archive({
+    'Site/index.html': '<title>Icon fixture</title><link rel="manifest" href="config/site.webmanifest">',
+    'Site/config/site.webmanifest': JSON.stringify({ icons: [
+      { src: '../images/maskable.svg', purpose: 'maskable' },
+      { src: '../images/original%20colors.svg?rev=1', purpose: 'any' },
+    ] }),
+    'Site/images/original colors.svg': artwork,
+    'Site/images/maskable.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+  });
+  const { uploadId } = await stage('zip', { 'icons.zip': bundle });
+  deploy.publish(publisher, { uploadId, slug: 'icon-fixture', name: 'Icon fixture' });
+  const original = await deploy.icon('icon-fixture');
+  assert.equal(original.type, 'image/svg+xml');
+  assert.equal(await readFile(original.file, 'utf8'), artwork);
+
+  const replacement = await stage('folder', {
+    'Site/index.html': '<title>Icon update</title><base href="/images/"><link rel="shortcut icon" href="new.png">',
+    'Site/images/new.png': png,
+  });
+  deploy.publish(publisher, { uploadId: replacement.uploadId, replaceSlug: 'icon-fixture' });
+  const updated = await deploy.icon('icon-fixture');
+  assert.equal(updated.type, 'image/png');
+  assert.deepEqual(await readFile(updated.file), png);
+  deploy.rollback(publisher, 'icon-fixture');
+  deploy.setState(publisher, 'icon-fixture', false);
+  assert.deepEqual(await deploy.icon('icon-fixture'), original);
+});
+
+test('rejects external, escaping, and fake icons, with a bundled favicon fallback', async t => {
+  const { deploy, stage } = await fixture(t);
+  const ico = Buffer.from('000001000100010100000100200030000000160000002800000001000000020000000100200000000000040000000000000000000000000000000000000026b7eaff00000000', 'hex');
+  const files = {
+    'Project/package.json': '{"scripts":{"build":"example"}}',
+    'Project/index.html': 'Unbuilt project',
+    'Project/src/main.ts': 'const unbuilt = true;',
+    'Project/outside.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    'Project/dist/index.html': '<title>Safe fixture</title><link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="https://127.0.0.1:1/remote.png">',
+    'Project/dist/manifest.webmanifest': JSON.stringify({ icons: [
+      { src: '//127.0.0.1:1/remote.png' },
+      { src: '../outside.svg' },
+      { src: 'nested%2ficon.svg' },
+      { src: 'pretender.svg' },
+    ] }),
+    'Project/dist/nested/icon.svg': '<svg xmlns="http://www.w3.org/2000/svg"/>',
+    'Project/dist/pretender.svg': '<!doctype html><html><script>alert(1)</script></html>',
+  };
+  const packageWithoutIcon = await stage('zip', { 'no-icons.zip': archive(files) });
+  deploy.publish(publisher, { uploadId: packageWithoutIcon.uploadId, slug: 'no-icon' });
+  assert.equal(await deploy.icon('no-icon'), null);
+
+  const packageWithIcon = await stage('zip', { 'fallback.zip': archive({ ...files, 'Project/dist/favicon.ico': ico }) });
+  deploy.publish(publisher, { uploadId: packageWithIcon.uploadId, slug: 'fallback' });
+  const fallback = await deploy.icon('fallback');
+  assert.equal(fallback.type, 'image/x-icon');
+  assert.deepEqual(await readFile(fallback.file), ico);
+  await assert.rejects(deploy.icon('missing'), { status: 404 });
 });
 
 test('enforces publisher controls, keeps public links, and supports owner removal', async t => {
