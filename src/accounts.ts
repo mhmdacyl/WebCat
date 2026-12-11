@@ -2,9 +2,10 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { Router, type Request, type Response } from 'express';
 import { activityEvent } from './activity.js';
-import { browserOnly, noStore } from './http.js';
+import { browserOnly, httpError, noStore } from './http.js';
 
 export type Actor = { id: number; username: string; role: 'owner' | 'member' };
+export type McpTokenPermission = 'publish' | 'admin';
 
 type AccountOptions = {
   adminOrigin: string;
@@ -68,9 +69,15 @@ function positiveId(value: unknown) {
   return Number.isSafeInteger(id) && id > 0 ? id : 0;
 }
 
+function readActor(row: Record<string, SQLOutputValue>): Actor;
+function readActor(row: Record<string, SQLOutputValue> | undefined): Actor | null;
 function readActor(row: Record<string, SQLOutputValue> | undefined): Actor | null {
   if (!row) return null;
   return { id: Number(row.id), username: String(row.username), role: row.role as Actor['role'] };
+}
+
+function mcpPermission(actor: Actor, adminTokenId: SQLOutputValue): McpTokenPermission {
+  return actor.role === 'owner' && adminTokenId !== null ? 'admin' : 'publish';
 }
 
 function error(response: Response, status: number, message: string) {
@@ -117,6 +124,9 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
       created_at INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS tokens_by_user ON api_tokens(user_id);
+    CREATE TABLE IF NOT EXISTS mcp_admin_tokens (
+      token_id INTEGER PRIMARY KEY REFERENCES api_tokens(id) ON DELETE CASCADE
+    );
 
     CREATE TABLE IF NOT EXISTS pairing_codes (
       digest TEXT PRIMARY KEY,
@@ -186,14 +196,20 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     response.cookie(cookieName, session, { ...cookieOptions, maxAge: SESSION_AGE });
   }
 
-  function authenticateToken(raw: string): Actor | null {
+  function authenticateMcpToken(raw: string): { actor: Actor; name: string; permission: McpTokenPermission } | null {
     if (!API_TOKEN.test(raw)) return null;
     const row = db.prepare(`
-      SELECT users.id, users.username, users.role
+      SELECT users.id, users.username, users.role, api_tokens.name, mcp_admin_tokens.token_id AS admin_token_id
       FROM api_tokens JOIN users ON users.id = api_tokens.user_id
+      LEFT JOIN mcp_admin_tokens ON mcp_admin_tokens.token_id = api_tokens.id
       WHERE api_tokens.digest = ? AND users.active = 1
     `).get(digest(raw));
-    return readActor(row);
+    const actor = readActor(row);
+    return row && actor ? { actor, name: String(row.name), permission: mcpPermission(actor, row.admin_token_id) } : null;
+  }
+
+  function authenticateToken(raw: string): Actor | null {
+    return authenticateMcpToken(raw)?.actor ?? null;
   }
 
   function consumePairingCode(raw: string): Actor | null {
@@ -208,6 +224,51 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM api_tokens WHERE user_id = ?').run(userId);
     db.prepare('DELETE FROM pairing_codes WHERE user_id = ?').run(userId);
+  }
+
+  function requireActiveOwner(actor: Actor) {
+    const current = getActor(actor.id);
+    if (!current) throw httpError(401, 'Sign in to continue.');
+    if (actor.role !== 'owner' || current.role !== 'owner') throw httpError(403, 'Only the Owner can manage users.');
+  }
+
+  function listUsers(actor: Actor): Actor[] {
+    requireActiveOwner(actor);
+    const rows = db.prepare('SELECT id, username, role FROM users WHERE active = 1 ORDER BY role DESC, username').all();
+    return rows.map(row => readActor(row));
+  }
+
+  async function createMember(actor: Actor, username: unknown, password: unknown, authorize?: () => void): Promise<Actor> {
+    requireActiveOwner(actor);
+    if (!usernameValid(username)) {
+      throw httpError(400, 'Use a 3–32 character username with letters, numbers, periods, underscores or hyphens.');
+    }
+    if (!passwordValid(password)) throw httpError(400, 'Use a password between 12 and 128 characters.');
+    const hash = await passwordHash(password);
+    return transaction(db, () => {
+      requireActiveOwner(actor);
+      authorize?.();
+      const user = readActor(db.prepare(`
+        INSERT INTO users (username, role, password_hash) VALUES (?, 'member', ?)
+        ON CONFLICT DO NOTHING RETURNING id, username, role
+      `).get(username, hash));
+      if (!user) throw httpError(409, 'That username is already in use.');
+      return user;
+    });
+  }
+
+  function removeMember(actor: Actor, id: number): void {
+    transaction(db, () => {
+      requireActiveOwner(actor);
+      const target = Number.isSafeInteger(id) && id > 0 ? getActor(id) : null;
+      if (!target) throw httpError(404, 'User not found.');
+      if (target.role === 'owner') throw httpError(409, 'The Owner account cannot be removed.');
+      db.prepare(`
+        UPDATE users SET active = 0, password_hash = '', credential_version = credential_version + 1
+        WHERE id = ?
+      `).run(id);
+      revokeCredentials(id);
+    });
   }
 
   function checkAttempt(request: Request, response: Response) {
@@ -340,44 +401,27 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
   });
 
   router.get('/users', (request, response) => {
-    if (!requireActor(request, response, true)) return;
-    const users = db.prepare(`
-      SELECT id, username, role FROM users WHERE active = 1 ORDER BY role DESC, username
-    `).all();
-    response.json({ users });
+    const actor = requireActor(request, response, true);
+    if (!actor) return;
+    response.json({ users: listUsers(actor) });
   });
 
   router.post('/users', activityEvent('Add user'), safeMutation, async (request, response) => {
-    if (!requireActor(request, response, true)) return;
+    const actor = requireActor(request, response, true);
+    if (!actor) return;
     const { username, password } = request.body ?? {};
-    if (!usernameValid(username)) {
-      return error(response, 400, 'Use a 3–32 character username with letters, numbers, periods, underscores or hyphens.');
-    }
-    if (!passwordValid(password)) return error(response, 400, 'Use a password between 12 and 128 characters.');
-
-    const hash = await passwordHash(password);
-    if (!requireActor(request, response, true)) return;
-    const user = db.prepare(`
-      INSERT INTO users (username, role, password_hash) VALUES (?, 'member', ?)
-      ON CONFLICT DO NOTHING RETURNING id, username, role
-    `).get(username, hash) as Actor | undefined;
-    if (!user) return error(response, 409, 'That username is already in use.');
+    const user = await createMember(actor, username, password, () => {
+      const current = getSession(request);
+      response.locals.actor = current;
+      if (current?.id !== actor.id) throw httpError(401, 'Sign in to continue.');
+    });
     response.status(201).json({ user });
   });
 
   router.delete('/users/:id', activityEvent('Remove user'), safeMutation, (request, response) => {
-    if (!requireActor(request, response, true)) return;
-    const id = positiveId(request.params.id);
-    const target = getActor(id);
-    if (!target) return error(response, 404, 'User not found.');
-    if (target.role === 'owner') return error(response, 409, 'The Owner account cannot be removed.');
-    transaction(db, () => {
-      db.prepare(`
-        UPDATE users SET active = 0, password_hash = '', credential_version = credential_version + 1
-        WHERE id = ?
-      `).run(id);
-      revokeCredentials(id);
-    });
+    const actor = requireActor(request, response, true);
+    if (!actor) return;
+    removeMember(actor, positiveId(request.params.id));
     response.status(204).end();
   });
 
@@ -385,10 +429,14 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     const actor = requireActor(request, response);
     if (!actor) return;
     const rows = db.prepare(`
-      SELECT id, name, created_at FROM api_tokens WHERE user_id = ? ORDER BY id DESC
+      SELECT api_tokens.id, api_tokens.name, api_tokens.created_at, mcp_admin_tokens.token_id AS admin_token_id
+      FROM api_tokens LEFT JOIN mcp_admin_tokens ON mcp_admin_tokens.token_id = api_tokens.id
+      WHERE api_tokens.user_id = ? ORDER BY api_tokens.id DESC
     `).all(actor.id);
     response.json({
-      tokens: rows.map(({ id, name, created_at }) => ({ id, name, createdAt: new Date(Number(created_at)).toISOString() })),
+      tokens: rows.map(({ id, name, created_at, admin_token_id }) => ({
+        id, name, permission: mcpPermission(actor, admin_token_id), createdAt: new Date(Number(created_at)).toISOString(),
+      })),
     });
   });
 
@@ -397,12 +445,22 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     if (!actor) return;
     const name = typeof request.body?.name === 'string' ? request.body.name.trim() : '';
     if (!name || name.length > 80) return error(response, 400, 'Enter a token name between 1 and 80 characters.');
+    const requestedPermission = request.body?.permission;
+    const permission = requestedPermission === undefined ? 'publish' : requestedPermission;
+    if (permission !== 'publish' && permission !== 'admin') return error(response, 400, 'Choose a valid MCP token permission.');
     const token = `wct_${randomBytes(32).toString('base64url')}`;
     const createdAt = Date.now();
-    const result = db.prepare('INSERT INTO api_tokens (digest, user_id, name, created_at) VALUES (?, ?, ?, ?)')
-      .run(digest(token), actor.id, name, createdAt);
+    const id = transaction(db, () => {
+      if (permission === 'admin' && getActor(actor.id)?.role !== 'owner') {
+        throw httpError(403, 'Only the Owner can create an admin MCP token.');
+      }
+      const result = db.prepare('INSERT INTO api_tokens (digest, user_id, name, created_at) VALUES (?, ?, ?, ?)')
+        .run(digest(token), actor.id, name, createdAt);
+      if (permission === 'admin') db.prepare('INSERT INTO mcp_admin_tokens (token_id) VALUES (?)').run(result.lastInsertRowid);
+      return Number(result.lastInsertRowid);
+    });
     response.status(201).json({
-      id: Number(result.lastInsertRowid), name, token, createdAt: new Date(createdAt).toISOString(),
+      id, name, token, permission, createdAt: new Date(createdAt).toISOString(),
     });
   });
 
@@ -426,5 +484,8 @@ export function createAccounts(db: DatabaseSync, options: AccountOptions) {
     response.status(201).json({ code, expiresAt: new Date(now + PAIRING_AGE).toISOString() });
   });
 
-  return { router, hasOwner, getSession, getActor, getCredentialVersion, authenticateToken, consumePairingCode };
+  return {
+    router, hasOwner, getSession, getActor, getCredentialVersion, authenticateToken, authenticateMcpToken,
+    consumePairingCode, listUsers, createMember, removeMember,
+  };
 }

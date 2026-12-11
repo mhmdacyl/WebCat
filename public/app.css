@@ -317,6 +317,11 @@ input[type=file]::file-selector-button {
 .copy-row code { flex: 1; padding: 9px 11px; background: var(--canvas); border: 1px solid var(--line); border-radius: var(--radius); font-size: .86rem; overflow-wrap: anywhere; user-select: all; }
 .inline-form { display: flex; gap: 7px; align-items: end; }
 .inline-form label { flex: 1; }
+.mcp-endpoints { display: grid; gap: 16px; margin-top: 12px; }
+.mcp-endpoint h3 { font-size: .9rem; }
+.mcp-endpoint .copy-row { margin-top: 4px; }
+.mcp-token-form { flex-wrap: wrap; }
+.mcp-token-form label { flex: 1 1 110px; }
 .rows { padding: 0; list-style: none; margin: 0; }
 .rows li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 52px; padding-block: 8px; overflow-wrap: anywhere; }
 .rows li + li { border-top: 1px solid var(--line); }
@@ -364,4 +369,5 @@ dialog form { padding: clamp(16px, 4vw, 26px); }
 
 @media (max-width: 430px) {
   .copy-row, .inline-form { align-items: stretch; flex-direction: column; }
+  .mcp-token-form label { flex-basis: auto; }
 }

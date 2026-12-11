@@ -28,9 +28,10 @@ const slugPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const usernamePattern = /^[a-z0-9][a-z0-9_.-]{2,31}$/i;
 const passwordHash = /^[0-9a-f]{32}:[0-9a-f]{64}$/;
 const transientTables = ['sessions', 'api_tokens', 'pairing_codes', 'oauth_codes', 'oauth_tokens', 'mcp_upload_tickets', 'webcat_uploads'];
+const optionalTransientTables = ['mcp_admin_tokens', 'mcp_upload_attribution'];
 const revisionHistoryTable = 'webcat_app_revisions';
 const deployTokensTable = 'webcat_deploy_tokens';
-const optionalTables = [revisionHistoryTable, deployTokensTable];
+const optionalTables = [revisionHistoryTable, deployTokensTable, ...optionalTransientTables];
 
 type Options = { dataDir: string; dataRoot: string; pinRevisions: () => () => void };
 type BackupFile = { archivePath: string; diskPath: string; size: number };
@@ -63,6 +64,11 @@ function hasTable(rows: ReturnType<typeof schema>, name: string): boolean {
   return rows.some(row => row.type === 'table' && row.name === name);
 }
 
+function transientTablesIn(rows: ReturnType<typeof schema>) {
+  const optional = optionalTransientTables.filter(table => hasTable(rows, table));
+  return [...optional, ...transientTables];
+}
+
 function backupRows(db: DatabaseSync): Revision[] {
   return db.prepare('SELECT id, number, root, entry, size, spa FROM webcat_revisions ORDER BY id').all() as Revision[];
 }
@@ -76,7 +82,7 @@ async function snapshot(source: DatabaseSync, destination: string): Promise<Revi
       ? `SELECT revision_id FROM ${revisionHistoryTable}`
       : 'SELECT active FROM webcat_apps UNION SELECT previous FROM webcat_apps WHERE previous IS NOT NULL';
     copy.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON; BEGIN IMMEDIATE;');
-    for (const table of transientTables) copy.exec(`DELETE FROM ${table}`);
+    for (const table of transientTablesIn(rows)) copy.exec(`DELETE FROM ${table}`);
     if (hasTable(rows, deployTokensTable)) copy.exec(`DELETE FROM ${deployTokensTable}`);
     copy.exec(`DELETE FROM webcat_revisions WHERE id NOT IN (${retained}); COMMIT; VACUUM;`);
     return backupRows(copy);
@@ -322,15 +328,18 @@ function validateDatabase(file: string, expectedSchema: ReturnType<typeof schema
     const users = new Map<number, string>();
     let ownerCount = 0;
     for (const row of db.prepare('SELECT id, username, role, password_hash, active, credential_version FROM users').iterate()) {
+      const activeAccount = row.active === 1 && (row.role === 'owner' || row.role === 'member')
+        && typeof row.password_hash === 'string' && passwordHash.test(row.password_hash);
+      const removedMember = row.active === 0 && row.role === 'member' && row.password_hash === '';
       if (!positive(row.id) || typeof row.username !== 'string' || !usernamePattern.test(row.username)
-        || !positive(row.credential_version) || typeof row.password_hash !== 'string' || !passwordHash.test(row.password_hash)) {
+        || !positive(row.credential_version) || (!activeAccount && !removedMember)) {
         throw invalidBackup('The backup includes invalid account data.');
       }
       if (row.role === 'owner' && row.active === 1) ownerCount++;
       users.set(Number(row.id), row.username);
     }
     if (ownerCount !== 1) throw invalidBackup('The WebCat backup must have exactly one active Owner account.');
-    for (const table of transientTables) {
+    for (const table of transientTablesIn(actual)) {
       if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) throw invalidBackup('The backup unexpectedly contains live sessions, tokens or uploads.');
     }
 

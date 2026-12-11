@@ -211,6 +211,7 @@ function showGateStep(step, message = '') {
 
 function showWorkspace(actor) {
   user = actor;
+  const isOwner = user.role === 'owner';
   apps = [];
   filter = 'all';
   selectedAppSlug = null;
@@ -218,10 +219,13 @@ function showWorkspace(actor) {
   byId('gate').hidden = true;
   byId('workspace').hidden = false;
   byId('toast').hidden = true;
-  byId('account-name').textContent = `${user.username} · ${user.role === 'owner' ? 'Owner' : 'Member'}`;
-  byId('user-nav').hidden = user.role !== 'owner';
-  byId('activity-nav').hidden = user.role !== 'owner';
-  byId('backup-nav').hidden = user.role !== 'owner';
+  byId('account-name').textContent = `${user.username} · ${isOwner ? 'Owner' : 'Member'}`;
+  byId('user-nav').hidden = !isOwner;
+  byId('activity-nav').hidden = !isOwner;
+  byId('backup-nav').hidden = !isOwner;
+  byId('token-permission-row').hidden = !isOwner;
+  byId('token-permission-help').hidden = !isOwner;
+  byId('token-form').elements.permission.disabled = !isOwner;
   byId('password-form').reset();
   feedback(byId('password-status'));
   navigate('apps');
@@ -745,9 +749,13 @@ function activityEntry(event) {
 
   const details = element('div', undefined, 'activity-details');
   const facts = element('dl', undefined, 'activity-facts');
-  const actor = event.actor || (event.source === 'apps' ? 'Anonymous visitor' : event.source === 'server' ? 'System' : 'Anonymous request');
+  const connection = event.source === 'mcp' && event.connectionName ? `${event.connectionName} - MCP` : null;
+  const actor = connection || event.actor || (event.source === 'apps' ? 'Anonymous visitor' : event.source === 'server' ? 'System' : 'Anonymous request');
   const duration = Number.isFinite(event.durationMs) ? `${numberFormat.format(event.durationMs)} ms` : undefined;
-  for (const [label, value] of [['App', event.app], ['Actor', actor], ['IP', event.ip], ['Status', event.status], ['Duration', duration]]) {
+  for (const [label, value] of [
+    ['App', event.app], ['Actor', actor], ['Account', connection ? event.actor : null],
+    ['IP', event.ip], ['Status', event.status], ['Duration', duration],
+  ]) {
     if (value == null || value === '') continue;
     const item = element('div');
     item.append(element('dt', label), element('dd', value));
@@ -857,12 +865,14 @@ function restoreExisting() {
   }, true);
 }
 
+function hideSecret(node) {
+  node.hidden = true;
+  node.replaceChildren();
+}
+
 function clearSecrets() {
-  for (const id of ['token-artifact', 'oauth-artifact']) {
-    const node = byId(id);
-    node.hidden = true;
-    node.replaceChildren();
-  }
+  hideSecret(byId('token-artifact'));
+  hideSecret(byId('oauth-artifact'));
 }
 
 async function writeClipboard(text) {
@@ -919,11 +929,16 @@ function showSecret(node, title, note, value) {
   node.hidden = false;
 }
 
+function tokenPermissionLabel(permission) {
+  return permission === 'admin' ? 'Admin' : 'Publish only';
+}
+
 function renderTokens(tokens) {
   const rows = tokens.map((token) => {
     const row = element('li');
     const label = element('div', undefined, 'row-label');
-    label.append(element('strong', token.name), element('small', calendarDate(token.createdAt)));
+    const details = [tokenPermissionLabel(token.permission), calendarDate(token.createdAt)].filter(Boolean).join(' · ');
+    label.append(element('strong', token.name), element('small', details));
     row.append(label, action('Revoke', () => {
       confirmDialog(`Revoke ${token.name}?`, 'The client using this token will lose access to WebCat.', 'Revoke token', async () => {
         await request(`/connections/tokens/${token.id}`, 'DELETE');
@@ -938,6 +953,33 @@ function renderTokens(tokens) {
   byId('token-empty').hidden = tokens.length !== 0;
 }
 
+function renderMcpEndpoints(config) {
+  const endpoints = [
+    ['Remote MCP URL', config.mcpRemoteUrl, true],
+    ['LAN MCP URL', config.mcpLanUrl],
+    ['Local MCP URL', config.mcpLocalUrl],
+  ];
+  const rows = [];
+  for (const [name, address, showWhenMissing] of endpoints) {
+    const url = publicUrl(address);
+    if (!url && !showWhenMissing) continue;
+    const row = element('div', undefined, 'mcp-endpoint');
+    row.append(element('h3', name));
+    if (url) {
+      const code = element('code', url);
+      const button = action('Copy URL', () => void copy(code, name));
+      button.setAttribute('aria-label', `Copy ${name}`);
+      const controls = element('div', undefined, 'copy-row');
+      controls.append(code, button);
+      row.append(controls);
+    } else {
+      row.append(element('p', 'Not configured', 'muted'));
+    }
+    rows.push(row);
+  }
+  byId('mcp-endpoints').replaceChildren(...rows);
+}
+
 async function loadConnections() {
   const actor = user;
   const status = byId('connection-status');
@@ -945,15 +987,14 @@ async function loadConnections() {
   try {
     const [config, { tokens }] = await Promise.all([request('/config'), request('/connections/tokens')]);
     if (user !== actor) return;
-    byId('mcp-url').textContent = config.mcpUrl;
+    renderMcpEndpoints(config);
+    const pairingConfigured = config.remoteOAuthConfigured ?? config.oauthConfigured;
     byId('oauth-client-id').textContent = config.oauthClientId;
-    byId('oauth-client-row').hidden = !config.oauthConfigured;
-    byId('pair-chatgpt').hidden = !config.oauthConfigured;
-    byId('oauth-help').textContent = config.mcpUsesLan
-      ? 'Open the HTTPS dashboard to connect ChatGPT.'
-      : config.oauthConfigured
-        ? 'Set up the MCP endpoint using OAuth, then enter a pairing code on the WebCat authorization screen.'
-        : 'Ask the server administrator to configure ChatGPT OAuth.';
+    byId('oauth-client-row').hidden = !pairingConfigured;
+    byId('oauth-action').hidden = !pairingConfigured;
+    byId('oauth-help').textContent = pairingConfigured
+      ? 'Use the remote MCP URL to connect ChatGPT with OAuth, then enter a pairing code on the WebCat authorization screen.'
+      : 'A public HTTPS MCP URL with OAuth is required to connect ChatGPT.';
     renderTokens(tokens);
     byId('connection-content').hidden = false;
     feedback(status);
@@ -991,7 +1032,6 @@ byId('retry-session').addEventListener('click', () => {
   else void loadSession();
 });
 byId('restore-existing').addEventListener('click', restoreExisting);
-byId('copy-endpoint').addEventListener('click', () => void copy(byId('mcp-url'), 'MCP URL'));
 byId('copy-client').addEventListener('click', () => void copy(byId('oauth-client-id'), 'client ID'));
 for (const id of ['dialog-close', 'dialog-cancel']) byId(id).addEventListener('click', () => dialog.close());
 dialog.addEventListener('cancel', (event) => { if (dialogBusy) event.preventDefault(); });
@@ -1113,15 +1153,17 @@ byId('token-form').addEventListener('submit', async (event) => {
   const form = event.currentTarget;
   const button = form.querySelector('button');
   const actor = user;
-  const { name } = values(form);
+  const { name, permission } = values(form);
+  const tokenArtifact = byId('token-artifact');
+  hideSecret(tokenArtifact);
   button.disabled = true;
   try {
-    const { token } = await request('/connections/tokens', 'POST', { name });
-    form.reset();
+    const token = await request('/connections/tokens', 'POST', { name, permission: actor?.role === 'owner' ? permission : 'publish' });
     if (user === actor && activeView === 'connections') {
-      showSecret(byId('token-artifact'), 'Bearer token', 'Copy it now. WebCat only shows it once.', token);
+      form.reset();
+      showSecret(tokenArtifact, 'WebCat Token', `${tokenPermissionLabel(token.permission)} access. Copy it now. WebCat only shows it once.`, token.token);
+      await loadConnections();
     }
-    await loadConnections();
   } catch (error) {
     if (user === actor) displayError(byId('connection-status'), error);
   } finally {

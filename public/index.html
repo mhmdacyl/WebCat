@@ -136,16 +136,23 @@
         <div id="connection-status" class="feedback" role="status"></div>
         <div id="connection-content" class="stack" hidden>
           <section class="panel" aria-labelledby="endpoint-title">
-            <h2 id="endpoint-title">MCP endpoint</h2>
-            <div class="copy-row"><code id="mcp-url"></code><button class="button" type="button" id="copy-endpoint">Copy URL</button></div>
+            <h2 id="endpoint-title">MCP endpoints</h2>
+            <div id="mcp-endpoints" class="mcp-endpoints"></div>
           </section>
           <div class="pairs">
             <section class="panel stack" aria-labelledby="tokens-title">
-              <div><h2 id="tokens-title">Codex and Claude</h2><p class="muted">Create a separate bearer token for each client.</p></div>
-              <form id="token-form" class="inline-form">
-                <label><span class="sr-only">Token name</span><input type="text" name="name" placeholder="Token name" required maxlength="80"></label>
+              <div><h2 id="tokens-title">WebCat tokens</h2><p class="muted">Create a separate token for each Codex or Claude connection.</p></div>
+              <form id="token-form" class="inline-form mcp-token-form">
+                <label>Token name <input type="text" name="name" placeholder="e.g. Codex" required maxlength="80"></label>
+                <label id="token-permission-row" hidden>Permission
+                  <select name="permission" aria-describedby="token-permission-help" disabled>
+                    <option value="publish">Publish only</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </label>
                 <button type="submit" class="button primary">Create token</button>
               </form>
+              <p id="token-permission-help" class="muted" hidden>Admin tokens can also manage your app revisions and status, remove any app, and manage member accounts.</p>
               <div id="token-artifact" class="secret" hidden></div>
               <ul id="token-list" class="rows" aria-label="Active tokens"></ul>
               <p id="token-empty" class="muted">No active tokens.</p>
@@ -153,7 +160,7 @@
             <section class="panel stack" aria-labelledby="oauth-title">
               <div><h2 id="oauth-title">ChatGPT</h2><p class="muted" id="oauth-help"></p></div>
               <div class="copy-row" id="oauth-client-row" hidden><code id="oauth-client-id"></code><button class="button" type="button" id="copy-client">Copy client ID</button></div>
-              <div><button type="button" class="button primary" id="pair-chatgpt">Create pairing code</button></div>
+              <div id="oauth-action" hidden><button type="button" class="button primary" id="pair-chatgpt">Create pairing code</button></div>
               <div id="oauth-artifact" class="secret" hidden></div>
             </section>
           </div>
@@ -174,7 +181,7 @@
           <div><h1 id="activity-title">Activity</h1><p class="muted">Review server events, account actions, and app requests.</p></div>
         </header>
         <form id="activity-filters" class="panel activity-filters" aria-label="Filter activity">
-          <label class="activity-search">Search <input type="search" name="search" maxlength="120" autocomplete="off" placeholder="Event, app, user, or IP"></label>
+          <label class="activity-search">Search <input type="search" name="search" maxlength="120" autocomplete="off" placeholder="Event, app, user, connection, or IP"></label>
           <label>Level <select name="level"><option value="">All levels</option><option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option></select></label>
           <label>Source <select name="source"><option value="">All sources</option><option value="server">Server</option><option value="dashboard">Dashboard</option><option value="apps">Apps</option><option value="mcp">MCP</option></select></label>
           <label>Results <select name="limit"><option>10</option><option>25</option><option>50</option><option selected>100</option><option>250</option><option>500</option></select></label>

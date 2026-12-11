@@ -7,6 +7,7 @@ import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -83,6 +84,13 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   const mcpUrl = new URL('/mcp', mcpOrigin);
   const dir = await mkdtemp(join(tmpdir(), 'webcat-integration-'));
   const freshDir = await mkdtemp(join(tmpdir(), 'webcat-restore-'));
+  const oldActivity = new DatabaseSync(join(dir, 'activity.sqlite'));
+  oldActivity.exec(`CREATE TABLE webcat_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, source TEXT NOT NULL,
+    event TEXT NOT NULL, level TEXT NOT NULL, actor TEXT, app TEXT, ip TEXT, status INTEGER, duration_ms INTEGER
+  )`);
+  oldActivity.prepare("INSERT INTO webcat_activity (timestamp, source, event, level, actor) VALUES (?, 'mcp', 'Legacy event', 'info', 'original-user')").run(Date.now());
+  oldActivity.close();
   const setupKey = randomBytes(24).toString('hex');
   const oauthSecret = randomBytes(24).toString('hex');
   const callback = 'https://chatgpt.com/connector_platform_oauth_redirect';
@@ -209,6 +217,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   const memberCookie = login.headers.get('set-cookie').split(';', 1)[0];
   assert.equal((await json(login, 200)).user.role, 'member');
   const token = (await json(await api('/connections/tokens', { method: 'POST', cookie: memberCookie, body: { name: 'Codex' } }), 201)).token;
+  assert.equal((await api('/connections/tokens', { method: 'POST', cookie: memberCookie, body: { name: 'Unauthorized', permission: 'admin' } })).status, 403);
 
   async function mcp(authToken) {
     const client = new Client({ name: 'webcat-integration-test', version: '1.0.0' });
@@ -227,6 +236,8 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
 
   const createUpload = await client.callTool({ name: 'prepare_upload' });
   const { uploadId, uploadUrl } = createUpload.structuredContent.result;
+  await stop();
+  await start();
   const manifest = JSON.stringify({ name: 'WebCat PWA', start_url: '/', scope: '/' });
   const bundle = new FormData();
   bundle.append('file', zip({ 'dist/index.html': '<link rel="manifest" href="/manifest.webmanifest"><h1>Original PWA</h1>', 'dist/manifest.webmanifest': manifest, 'dist/sw.js': 'self.addEventListener("fetch", () => {});' }), 'pwa.zip');
@@ -270,7 +281,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
       method: 'POST', cookie: memberCookie, body: { uploadId: dashboardUpload },
     }), 200);
     const visit = await requestAtPort(appsPort, host, `/?private=${queryValue}`, {
-      Accept: 'text/html', 'CF-Connecting-IP': '203.0.113.18',
+      Accept: 'text/html', 'CF-Connecting-IP': '203.0.113.18', Authorization: `Bearer ${token}`,
     });
     assert.equal(visit.status, 200, visit.text);
 
@@ -279,9 +290,12 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     assert.ok(has({ source: 'server', event: 'WebCat started' }));
     assert.ok(has({ source: 'dashboard', event: 'Sign in', status: 200, actor: 'webcat-member' }));
     assert.ok(has({ source: 'dashboard', event: 'Update app', status: 200, actor: 'webcat-member', app: 'example-pwa' }));
-    for (const event of ['Publish app', 'Update app']) {
-      assert.ok(has({ source: 'mcp', event, actor: 'webcat-member', app: 'example-pwa' }), event);
+    for (const event of ['Publish app', 'Update app', 'Upload app bundle']) {
+      assert.ok(has({ source: 'mcp', event, actor: 'webcat-member', connectionName: 'Codex' }), event);
     }
+    assert.ok(has({ source: 'mcp', event: 'Legacy event', actor: 'original-user', connectionName: null }));
+    const named = await json(await api('/activity?source=mcp&search=codex%20-%20mcp', { cookie: ownerCookie }), 200);
+    assert.ok(named.events.length > 0 && named.events.every(event => event.connectionName === 'Codex'));
 
     const warnings = await json(await api('/activity?source=dashboard&level=warning&search=sign%20in&limit=1', {
       cookie: ownerCookie,
@@ -300,6 +314,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     assert.deepEqual([opened.event, opened.actor, opened.app, opened.ip, opened.status], [
       'Open app', null, 'example-pwa', '127.0.0.1', 200,
     ]);
+    assert.equal(opened.connectionName, null);
     assert.ok(Number.isFinite(Date.parse(opened.timestamp)));
     assert.ok(Number.isFinite(opened.durationMs) && opened.durationMs >= 0);
 
@@ -331,10 +346,65 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   assert.equal((await fetch(oauthMetadata.token_endpoint, { method: 'POST', body: exchange })).status, 400);
   const oauthClient = await mcp(credentials.access_token);
   assert.equal((await oauthClient.callTool({ name: 'list_apps' })).structuredContent.result.length, 1);
+  const oauthEvents = await json(await api('/activity?source=mcp&search=chatgpt%20-%20mcp', { cookie: ownerCookie }), 200);
+  assert.ok(oauthEvents.events.some(event => event.connectionName === 'ChatGPT' && event.actor === 'webcat-member'));
 
   await stop();
   await start();
   assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
+
+  let savedAdminToken;
+  await t.test('Owner administration requires a dedicated token and preserves ownership', async () => {
+    const tokensPath = '/connections/tokens';
+    const mint = async (name, permission) => json(await api(tokensPath, { method: 'POST', cookie: ownerCookie, body: { name, permission } }), 201);
+    const publisher = await mint('Owner publisher');
+    const admin = await mint('Owner console', 'admin');
+    assert.equal(publisher.permission, 'publish');
+    assert.equal(admin.permission, 'admin');
+    const adminClient = await mcp(admin.token);
+    const publisherClient = await mcp(publisher.token);
+    for (const limited of [client, oauthClient, publisherClient]) {
+      assert.ok(!(await limited.listTools()).tools.some(tool => tool.name === 'remove_app' || tool.name === 'create_member'));
+      assert.equal((await limited.callTool({ name: 'remove_app', arguments: { slug: 'example-pwa' } })).isError, true);
+    }
+
+    const call = (name, args = {}) => adminClient.callTool({ name, arguments: args });
+    assert.ok((await adminClient.listTools()).tools.some(tool => tool.name === 'create_member'));
+    const temporaryPassword = 'member initial password fixture';
+    const added = await call('create_member', { username: 'mcp-member', password: temporaryPassword });
+    const created = added.structuredContent.result;
+    assert.equal(created.role, 'member');
+    assert.ok(!JSON.stringify(added).includes(temporaryPassword));
+    assert.equal((await api('/login', { method: 'POST', body: { username: created.username, password: temporaryPassword } })).status, 200);
+    const listed = (await call('list_users')).structuredContent.result;
+    assert.ok(listed.some(user => user.id === created.id && user.username === created.username));
+    const owner = listed.find(user => user.role === 'owner');
+    assert.equal((await call('remove_member', { id: owner.id })).isError, true);
+    assert.notEqual((await call('remove_member', { id: created.id })).isError, true);
+    assert.equal((await api('/login', { method: 'POST', body: { username: created.username, password: temporaryPassword } })).status, 401);
+
+    const testSlug = 'owner-demo';
+    assert.notEqual((await call('deploy_app', { slug: testSlug, name: 'Owner Demo', html: '<h1>First</h1>' })).isError, true);
+    assert.notEqual((await call('update_app', { slug: testSlug, html: '<h1>Second</h1>' })).isError, true);
+    assert.ok(!(await client.callTool({ name: 'list_apps' })).structuredContent.result.some(app => app.slug === testSlug));
+    assert.equal((await client.callTool({ name: 'get_app', arguments: { slug: testSlug } })).isError, true);
+    assert.equal((await client.callTool({ name: 'update_app', arguments: { slug: testSlug, html: '<h1>Forbidden</h1>' } })).isError, true);
+    assert.equal((await call('set_app_state', { slug: 'example-pwa', enabled: false })).isError, true);
+    assert.deepEqual((await call('list_app_revisions', { slug: testSlug })).structuredContent.result.map(item => item.revision), [2, 1]);
+    assert.equal((await call('activate_app_revision', { slug: testSlug, revision: 1, expectedRevision: 2 })).structuredContent.result.revision, 1);
+    assert.equal((await call('set_app_state', { slug: testSlug, enabled: false })).structuredContent.result.enabled, false);
+    assert.notEqual((await call('remove_app', { slug: testSlug })).isError, true);
+    const memberApp = await client.callTool({ name: 'deploy_app', arguments: { slug: 'member-demo', name: 'Member Demo', html: '<h1>Member app</h1>' } });
+    assert.notEqual(memberApp.isError, true);
+    assert.notEqual((await call('remove_app', { slug: 'member-demo' })).isError, true);
+
+    const events = await json(await api('/activity?source=mcp&search=owner%20console', { cookie: ownerCookie }), 200);
+    assert.ok(events.events.some(event => event.connectionName === 'Owner console' && event.actor === 'webcat-owner'));
+    assert.ok(!JSON.stringify(events).includes(temporaryPassword));
+    assert.equal((await api(`${tokensPath}/${admin.id}`, { method: 'DELETE', cookie: ownerCookie })).status, 204);
+    assert.equal((await call('list_users')).isError, true);
+    savedAdminToken = (await mint('Restore fixture', 'admin')).token;
+  });
 
   const historyPath = '/apps/example-pwa/revisions';
   const deployTokenPath = '/apps/example-pwa/deploy-token';
@@ -435,6 +505,8 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   const restoredLogin = await api('/login', { method: 'POST', body: { username: 'webcat-member', password } });
   assert.equal((await json(restoredLogin, 200)).user.role, 'member');
   const restoredCookie = restoredLogin.headers.get('set-cookie').split(';', 1)[0];
+  const staleAdmin = await mcp(savedAdminToken);
+  assert.equal((await staleAdmin.callTool({ name: 'list_users' })).isError, true);
   assert.deepEqual((await json(await api(historyPath, { cookie: restoredCookie }), 200)).revisions, savedRevisions);
   assert.deepEqual(await json(await api(deployTokenPath, { cookie: restoredCookie }), 200), { createdAt: null, deployUrl });
   assert.equal((await deployFromActions(automationToken, 'pre-restore token')).status, 401);
@@ -523,13 +595,19 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
   ]) {
     const config = await dashboard(dashboardUrl, '/api/config', { headers });
     assert.equal(config.status, 200, config.text);
-    const { mcpUrl, oauthConfigured: oauth } = JSON.parse(config.text);
+    const { mcpUrl, oauthConfigured: oauth, mcpRemoteUrl, mcpLanUrl, mcpLocalUrl, remoteOAuthConfigured } = JSON.parse(config.text);
     assert.deepEqual({ mcpUrl, oauth }, { mcpUrl: endpoint.href, oauth: oauthConfigured });
+    assert.deepEqual({ mcpRemoteUrl, mcpLanUrl, mcpLocalUrl, remoteOAuthConfigured }, {
+      mcpRemoteUrl: primaryMcp.href, mcpLanUrl: lanMcp.href, mcpLocalUrl: null, remoteOAuthConfigured: true,
+    });
   }
 
   const tokenResponse = await dashboard(lan, '/api/connections/tokens', { headers: lanHeaders, body: { name: 'LAN test' } });
   assert.equal(tokenResponse.status, 201, tokenResponse.text);
   const { token } = JSON.parse(tokenResponse.text);
+  const adminTokenResponse = await dashboard(lan, '/api/connections/tokens', { headers: lanHeaders, body: { name: 'Admin fixture', permission: 'admin' } });
+  assert.equal(adminTokenResponse.status, 201, adminTokenResponse.text);
+  const { token: adminToken } = JSON.parse(adminTokenResponse.text);
 
   function mcpTool(endpoint, headers = {}, name = 'prepare_upload', args = {}) {
     return requestAtPort(mcpPort, endpoint.hostname, endpoint.pathname, {
@@ -553,6 +631,9 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
   assert.equal(JSON.parse(metadata.text).resource, primaryMcp.href);
 
   for (const endpoint of [primaryMcp, lanMcp]) {
+    const users = await mcpTool(endpoint, { Authorization: `Bearer ${adminToken}` }, 'list_users');
+    assert.equal(users.status, 200, users.text);
+    assert.equal(JSON.parse(users.text).result.structuredContent.result[0].username, user.username);
     const prepared = await mcpTool(endpoint, bearer);
     assert.equal(prepared.status, 200, prepared.text);
     const { uploadId, uploadUrl } = JSON.parse(prepared.text).result.structuredContent.result;

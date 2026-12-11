@@ -169,7 +169,7 @@ Changing the app domain or prefix changes the browser origin for existing apps. 
 
 ## Connect MCP clients
 
-Clients act with the permissions of the connected WebCat account. The **Connections** page shows the MCP URL for your setup.
+**Connections** shows each configured MCP URL with its own copy button. Set `WEBCAT_MCP_URL` to your HTTPS endpoint for remote access and optionally set `WEBCAT_MCP_LAN_URL` to keep a separate LAN address. Both addresses appear when both are configured.
 
 ### Codex on your computer
 
@@ -197,9 +197,15 @@ Clients can publish small HTML files inline. For ZIPs, call `prepare_upload`, se
 curl --fail-with-body -F 'file=@webcat-build.zip' "$WEBCAT_UPLOAD_URL"
 ```
 
+### Owner administration
+
+Member connections can list, inspect, and update their own apps and publish new apps. As the Owner, create a separate token with **Admin** permission under **Connections** to manage apps and members over MCP. Existing bearer tokens and ChatGPT pairing retain publishing access.
+
+An admin token can enable or disable the Owner’s apps, switch their revisions, remove any app, and list, create, or remove members. The Owner supplies the new member’s username and initial password. The MCP client receives that password as input during account creation. Use an HTTPS connection to encrypt it in transit. LAN HTTP carries both the admin token and the initial password without encryption.
+
 ## Activity
 
-In WebCat 0.1.8 and later, the Owner can open **Activity** to inspect sign-ins, deployment changes, MCP operations, server events, and hosted app opens or failures. Filter by level or source, search by event, app, username, or IP, and request up to 500 results. Public visitors appear as anonymous. Logs include operation names and available request metadata. Passwords, connection tokens, request bodies, and URL query values are excluded.
+The Owner can open **Activity** to inspect sign-ins, deployment changes, MCP operations, server events, and hosted app opens or failures. Named MCP connections and their ZIP uploads appear as **Token name - MCP**, and ChatGPT OAuth connections appear as **ChatGPT - MCP**. The WebCat username is shown alongside the connection name. Filter by level or source, search by event, app, username, connection, or IP, and request up to 500 results. Public visitors appear as anonymous. Logs include operation names and available request metadata. Passwords, token values, request bodies, and URL query values are excluded.
 
 WebCat keeps events for up to 30 days, with separate limits of 8,000 operational events and 2,000 hosted-app events. The activity database stays in the server data directory through a WebCat backup restore.
 

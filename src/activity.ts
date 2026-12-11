@@ -15,6 +15,7 @@ type ActivityEvent = {
   event: string;
   level?: ActivityLevel;
   actor?: string;
+  connectionName?: string;
   app?: string;
   ip?: string;
   status?: number;
@@ -30,6 +31,7 @@ type ActivityRow = {
   event: string;
   level: ActivityLevel;
   actor: string | null;
+  connectionName: string | null;
   app: string | null;
   ip: string | null;
   status: number | null;
@@ -79,7 +81,7 @@ function openDatabase(dataRoot: string) {
       CREATE TABLE IF NOT EXISTS webcat_activity (
         id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL,
         source TEXT NOT NULL, event TEXT NOT NULL, level TEXT NOT NULL,
-        actor TEXT, app TEXT, ip TEXT, status INTEGER, duration_ms INTEGER
+        actor TEXT, app TEXT, ip TEXT, status INTEGER, duration_ms INTEGER, connection_name TEXT
       );
       CREATE INDEX IF NOT EXISTS webcat_activity_age ON webcat_activity(timestamp);
       CREATE INDEX IF NOT EXISTS webcat_activity_bucket ON webcat_activity((source = 'apps'), id);
@@ -93,18 +95,23 @@ function openDatabase(dataRoot: string) {
         );
       END;
     `);
+    if (!db.prepare('PRAGMA table_info(webcat_activity)').all().some(column => column.name === 'connection_name')) {
+      db.exec('ALTER TABLE webcat_activity ADD COLUMN connection_name TEXT');
+    }
     const insert = db.prepare(`
-      INSERT INTO webcat_activity (timestamp, source, event, level, actor, app, ip, status, duration_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO webcat_activity (timestamp, source, event, level, actor, app, ip, status, duration_ms, connection_name)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const latest = db.prepare(`
-      SELECT id, timestamp, source, event, level, actor, app, ip, status, duration_ms AS durationMs
+      SELECT id, timestamp, source, event, level, actor, app, ip, status,
+        duration_ms AS durationMs, connection_name AS connectionName
       FROM webcat_activity
       WHERE timestamp >= :oldest
         AND (:source IS NULL OR source = :source)
         AND (:level IS NULL OR level = :level)
         AND (:search = '' OR instr(lower(event), :search) > 0
-          OR instr(lower(actor), :search) > 0 OR instr(lower(app), :search) > 0
+          OR instr(lower(actor), :search) > 0 OR instr(lower(connection_name || ' - MCP'), :search) > 0
+          OR instr(lower(app), :search) > 0
           OR instr(lower(ip), :search) > 0 OR instr(CAST(status AS TEXT), :search) > 0)
       ORDER BY id DESC LIMIT :limit
     `);
@@ -160,7 +167,8 @@ export function createActivity(dataRoot: string, trustedProxyIps?: string) {
       database.insert.run(Date.now(), input.source, event, input.level ?? 'info',
         boundedText(input.actor, 120), boundedText(input.app, 63), normalizedIp(input.ip),
         Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
-        Number.isFinite(duration) && duration >= 0 ? Math.round(duration) : null);
+        Number.isFinite(duration) && duration >= 0 ? Math.round(duration) : null,
+        boundedText(input.connectionName, 80));
     } catch {
       warn();
     }
@@ -180,7 +188,9 @@ export function createActivity(dataRoot: string, trustedProxyIps?: string) {
         record({
           source, status, event: activity?.event ?? 'Request failed',
           level: status >= 500 ? 'error' : activity?.level ?? (status >= 400 ? 'warning' : 'info'),
-          actor: response.locals.actor?.username, app: activity?.app, ip: client ?? peer ?? undefined,
+          actor: response.locals.actor?.username, app: activity?.app,
+          connectionName: source === 'mcp' ? response.locals.mcpConnectionName : undefined,
+          ip: client ?? peer ?? undefined,
           durationMs: performance.now() - started,
         });
       });

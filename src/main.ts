@@ -215,7 +215,14 @@ function startWebcat(instance: string | null) {
   admin.get('/api/config', (req, res) => {
     const connectionUrl = mcpLanUrl && req.headers.host?.toLowerCase() === adminLanUrl?.host ? mcpLanUrl : mcpUrl;
     const mcpUsesLan = connectionUrl === mcpLanUrl;
-    res.json({ mcpUrl: connectionUrl.href, mcpUsesLan, oauthClientId, oauthConfigured: !mcpUsesLan && oauth.enabled });
+    const remote = mcpUrl.protocol === 'https:';
+    res.json({
+      mcpUrl: connectionUrl.href, mcpUsesLan, oauthClientId, oauthConfigured: !mcpUsesLan && oauth.enabled,
+      mcpRemoteUrl: remote ? mcpUrl.href : null,
+      mcpLanUrl: mcpLanUrl?.href ?? null,
+      mcpLocalUrl: remote ? null : mcpUrl.href,
+      remoteOAuthConfigured: remote && oauth.enabled,
+    });
   });
   admin.get('/api/activity', (req, res) => {
     if (res.locals.actor.role !== 'owner') throw httpError(403, 'Only the WebCat Owner can view activity.');
