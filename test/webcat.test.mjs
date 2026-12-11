@@ -125,6 +125,9 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     const assets = ['app.css', 'workspace.css', 'app.js'];
     for (const asset of assets) hash.update(await readFile(join('public', asset)));
     const version = hash.digest('hex').slice(0, 16);
+    const touchIconPng = await readFile(join('public', 'webcat-icon-180.png'));
+    const touchIconVersion = createHash('sha256').update(touchIconPng).digest('hex').slice(0, 16);
+    const touchIconPath = `/apple-touch-icon.png?v=${touchIconVersion}`;
     for (const path of ['/', '/index.html']) {
       const page = await fetch(`${admin}${path}`, { headers: {
         'X-Forwarded-Host': 'unrelated.example.test', 'X-Forwarded-Proto': 'https',
@@ -141,7 +144,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
         .map(node => Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])));
       assert.equal(tags.find(tag => tag.rel === 'manifest')?.href, '/webcat.webmanifest');
       const touchIcon = tags.find(tag => tag.rel === 'apple-touch-icon');
-      assert.equal(touchIcon?.href, '/webcat-icon-180.png');
+      assert.equal(touchIcon?.href, touchIconPath);
       assert.equal(touchIcon?.sizes, '180x180');
       for (const [property, expected] of Object.entries({
         'og:title': 'WebCat',
@@ -153,6 +156,14 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
         assert.deepEqual(tags.filter(tag => tag.property === property).map(tag => tag.content), [expected], property);
       }
       assert.ok(tags.find(tag => tag.property === 'og:description')?.content?.trim());
+    }
+
+    for (const path of [touchIconPath, '/apple-touch-icon.png', '/apple-touch-icon-180x180.png', '/apple-touch-icon-precomposed.png']) {
+      const request = await fetch(`${admin}${path}`, { redirect: 'manual' });
+      assert.equal(request.status, 200, path);
+      assert.equal(request.headers.get('content-type'), 'image/png');
+      assert.equal(request.headers.get('cache-control'), 'no-cache');
+      assert.deepEqual(Buffer.from(await request.arrayBuffer()), touchIconPng);
     }
 
     const manifestResponse = await fetch(`${admin}/webcat.webmanifest`);

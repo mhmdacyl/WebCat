@@ -120,8 +120,11 @@ const dashboardAssets = createHash('sha256');
 for (const asset of ['app.css', 'workspace.css', 'app.js']) {
   dashboardAssets.update(readFileSync(join(publicDir, asset)));
 }
+const touchIcon = readFileSync(join(publicDir, 'webcat-icon-180.png'));
+const touchIconVersion = createHash('sha256').update(touchIcon).digest('hex').slice(0, 16);
 const dashboardHtml = readFileSync(join(publicDir, 'index.html'), 'utf8')
   .replaceAll('{{adminOrigin}}', adminUrl.origin)
+  .replaceAll('{{touchIconVersion}}', touchIconVersion)
   .replaceAll('{{assetVersion}}', dashboardAssets.digest('hex').slice(0, 16));
 const storage = createStorage(dataRoot);
 const activity = createActivity(dataRoot, configuration.WEBCAT_TRUSTED_PROXY_IPS);
@@ -297,6 +300,9 @@ function startWebcat(instance: string | null) {
   });
   admin.use('/api', (_req, res) => { res.status(404).json({ error: 'This WebCat operation was not found.' }); });
   admin.get('/logo.png', (_req, res) => { res.sendFile(join(root, 'WebCat Globe Orbit Logo.png')); });
+  admin.get(['/apple-touch-icon.png', '/apple-touch-icon-180x180.png', '/apple-touch-icon-precomposed.png'], (_req, res) => {
+    res.set('Cache-Control', 'no-cache').type('png').send(touchIcon);
+  });
   admin.get(['/', '/index.html'], (_req, res) => { res.set('Cache-Control', 'no-cache').type('html').send(dashboardHtml); });
   admin.use(express.static(publicDir, { dotfiles: 'deny', index: false }));
   admin.use(handleError);
