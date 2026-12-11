@@ -57,7 +57,14 @@ async function cleanTemporary(path: string) {
 }
 
 function schema(db: DatabaseSync) {
-  return db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all();
+  const rows = db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all();
+  return rows.map(row => {
+    // Version 0.1.12 changed the indentation of this table's SQL without changing its columns.
+    if (row.type === 'table' && row.name === 'mcp_upload_tickets' && typeof row.sql === 'string') {
+      return { ...row, sql: row.sql.replace(/\n +/g, '\n') };
+    }
+    return row;
+  });
 }
 
 function hasTable(rows: ReturnType<typeof schema>, name: string): boolean {

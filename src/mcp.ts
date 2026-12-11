@@ -56,11 +56,11 @@ export function createMcp(db: DatabaseSync, options: {
   const challenge = `Bearer resource_metadata="${getOAuthProtectedResourceMetadataUrl(url)}", scope="${manageScope}", error="invalid_token", error_description="Connect your WebCat account to continue"`;
   router.use(noStore);
 
+  db.exec(`CREATE TABLE IF NOT EXISTS mcp_upload_tickets (
+    digest TEXT PRIMARY KEY, user_id INTEGER NOT NULL, credential_version INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, upload_id TEXT
+  )`);
   db.exec(`
-    CREATE TABLE IF NOT EXISTS mcp_upload_tickets (
-      digest TEXT PRIMARY KEY, user_id INTEGER NOT NULL, credential_version INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, upload_id TEXT
-    );
     CREATE TABLE IF NOT EXISTS mcp_upload_attribution (
       ticket_digest TEXT PRIMARY KEY REFERENCES mcp_upload_tickets(digest) ON DELETE CASCADE,
       connection_name TEXT NOT NULL
@@ -190,7 +190,7 @@ export function createMcp(db: DatabaseSync, options: {
       return res.set('WWW-Authenticate', 'Bearer').status(401).json({ error: 'A WebCat connection token is required.' });
     }
     if (req.method !== 'POST') return res.set('Allow', 'POST').sendStatus(405);
-    const server = new McpServer({ name: 'WebCat', version: '0.1.12' }, {
+    const server = new McpServer({ name: 'WebCat', version: '0.1.13' }, {
       instructions: 'List deployments or publish a ready-to-host app. Open URLs are public. Only change or replace apps owned by your connected account. For binary or multi-file bundles, prepare a ZIP upload, send its bytes to the returned link, then call deploy_app or update_app with its ID.',
     });
     const securitySchemes = [{ type: 'oauth2', scopes: [manageScope] }];
