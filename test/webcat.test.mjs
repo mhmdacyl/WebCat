@@ -66,7 +66,10 @@ function requestAtPort(port, host, path, headers = {}, method = 'GET', body) {
     const req = request({ host: '127.0.0.1', port, path, method, headers: { Host: `${host}:${port}`, ...headers } }, res => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString() }));
+      res.on('end', () => {
+        const bytes = Buffer.concat(chunks);
+        resolve({ status: res.statusCode, headers: res.headers, text: bytes.toString(), bytes });
+      });
     });
     req.on('error', reject);
     req.end(body);
@@ -315,6 +318,56 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   await start();
   assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
 
+  const historyPath = '/apps/example-pwa/revisions';
+  const deployTokenPath = '/apps/example-pwa/deploy-token';
+  const deployUrl = `${admin}/api/automation/apps/example-pwa/deploy`;
+  let savedRevisions;
+  let automationToken;
+  async function deployFromActions(token, label, url = deployUrl) {
+    const body = new FormData();
+    body.append('file', zip({ 'index.html': `<h1>Original PWA: ${label}</h1>` }), 'build.zip');
+    return fetch(url, { method: 'PUT', headers: token ? { Authorization: `Bearer ${token}` } : {}, body });
+  }
+
+  await t.test('GitHub deploy tokens are app-scoped and support five switchable revisions', async () => {
+    assert.equal((await api(deployTokenPath, { cookie: ownerCookie })).status, 403);
+    assert.equal((await api(historyPath, { cookie: ownerCookie })).status, 403);
+    assert.deepEqual(await json(await api(deployTokenPath, { cookie: memberCookie }), 200), { createdAt: null, deployUrl });
+    automationToken = (await json(await api(deployTokenPath, { method: 'POST', cookie: memberCookie }), 201)).token;
+    assert.match(automationToken, /^wcd_[\w-]+$/);
+    assert.ok(!('token' in await json(await api(deployTokenPath, { cookie: memberCookie }), 200)));
+    assert.equal((await deployFromActions(null, 'unauthorized')).status, 401);
+    assert.equal((await deployFromActions(automationToken, 'wrong app', deployUrl.replace('example-pwa', 'another-app'))).status, 401);
+
+    const initial = await json(await api('/apps/example-pwa', { cookie: memberCookie }), 200);
+    for (let update = 1; update <= 5; update += 1) {
+      const app = await json(await deployFromActions(automationToken, `GitHub deploy ${update}`), 200);
+      assert.equal(app.revision, initial.revision + update);
+      assert.equal(app.url, initial.url);
+    }
+    const { revisions } = await json(await api(historyPath, { cookie: memberCookie }), 200);
+    assert.deepEqual(revisions.map(revision => revision.revision), [5, 4, 3, 2, 1].map(offset => initial.revision + offset));
+    assert.equal(revisions[0].active, true);
+    assert.match((await requestAtPort(appsPort, host, '/')).text, /GitHub deploy 5/);
+
+    const oldRevision = revisions.at(-1).revision;
+    const activate = (revision, expectedRevision) => api(`${historyPath}/${revision}/activate`, {
+      method: 'POST', cookie: memberCookie, body: { expectedRevision },
+    });
+    assert.equal((await activate(initial.revision, revisions[0].revision)).status, 404);
+    assert.equal((await activate(oldRevision, initial.revision)).status, 409);
+    const restored = await json(await activate(oldRevision, revisions[0].revision), 200);
+    assert.equal(restored.revision, oldRevision);
+    assert.match((await requestAtPort(appsPort, host, '/')).text, /GitHub deploy 1/);
+    ({ revisions: savedRevisions } = await json(await api(historyPath, { cookie: memberCookie }), 200));
+    assert.deepEqual(savedRevisions.map(({ revision, active }) => [revision, active]),
+      revisions.map(({ revision }) => [revision, revision === oldRevision]));
+
+    const oldToken = automationToken;
+    automationToken = (await json(await api(deployTokenPath, { method: 'POST', cookie: memberCookie }), 201)).token;
+    assert.equal((await deployFromActions(oldToken, 'superseded token')).status, 401);
+  });
+
   assert.equal((await api('/backup', { cookie: memberCookie })).status, 403);
   const download = await api('/backup', { cookie: ownerCookie });
   assert.equal(download.status, 200);
@@ -323,6 +376,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   assert.ok(archive.size > 100);
   assert.equal((await api('/apps/example-pwa/state', { method: 'POST', cookie: memberCookie, body: { enabled: false } })).status, 200);
   assert.equal((await requestAtPort(appsPort, host, '/')).status, 404);
+  assert.equal((await api('/apps/example-pwa/install', { cookie: memberCookie })).status, 404);
 
   const restore = new FormData();
   restore.append('confirm', 'RESTORE');
@@ -342,7 +396,7 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
     assert.fail(`WebCat did not apply the backup\n${logs}`);
   }
   await waitForRestore();
-  assert.match((await requestAtPort(appsPort, host, '/')).text, /Original PWA/);
+  assert.match((await requestAtPort(appsPort, host, '/')).text, /GitHub deploy 1/);
   const ownerLogin = await api('/login', { method: 'POST', body: { username: 'webcat-owner', password } });
   ownerCookie = ownerLogin.headers.get('set-cookie').split(';', 1)[0];
   assert.equal((await json(ownerLogin, 200)).user.role, 'owner');
@@ -362,6 +416,10 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   await waitForRestore();
   const restoredLogin = await api('/login', { method: 'POST', body: { username: 'webcat-member', password } });
   assert.equal((await json(restoredLogin, 200)).user.role, 'member');
+  const restoredCookie = restoredLogin.headers.get('set-cookie').split(';', 1)[0];
+  assert.deepEqual((await json(await api(historyPath, { cookie: restoredCookie }), 200)).revisions, savedRevisions);
+  assert.deepEqual(await json(await api(deployTokenPath, { cookie: restoredCookie }), 200), { createdAt: null, deployUrl });
+  assert.equal((await deployFromActions(automationToken, 'pre-restore token')).status, 401);
 });
 
 test('the optional LAN dashboard and MCP endpoint use their own hosts and authentication', { timeout: 15_000 }, async t => {
@@ -502,7 +560,21 @@ test('the optional LAN dashboard and MCP endpoint use their own hosts and authen
     assert.equal(published.structuredContent.result.url, publicLink);
 
     const listed = await dashboard(lan, '/api/apps', { headers: lanHeaders });
-    assert.equal(JSON.parse(listed.text).apps.find(app => app.slug === slug).url, publicLink);
+    const listedApp = JSON.parse(listed.text).apps.find(app => app.slug === slug);
+    assert.equal(listedApp.url, publicLink);
+    assert.equal(listedApp.openUrl, appUrl.href);
+
+    const installPath = `/api/apps/${slug}/install`;
+    assert.equal((await publicRequest(installPath)).status, 401);
+    const install = await dashboard(lan, installPath, { headers: lanHeaders });
+    assert.equal(install.status, 200, install.text);
+    const { url, qrUrl } = JSON.parse(install.text);
+    assert.equal(url, appUrl.href);
+    assert.equal(qrUrl, `${installPath}-qr`);
+    const qr = await dashboard(lan, qrUrl, { headers: lanHeaders });
+    assert.equal(qr.status, 200, qr.text);
+    assert.match(qr.headers['content-type'], /^image\/png\b/);
+    assert.deepEqual(qr.bytes.subarray(0, 8), Buffer.from('89504e470d0a1a0a', 'hex'));
     const launcher = await publicRequest(`${alias}${query}`, 'GET');
     assert.equal(launcher.status, 200, launcher.text);
     assert.equal(launcher.headers.location, undefined);

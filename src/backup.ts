@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import busboy from 'busboy';
 import type { Request, Response } from 'express';
 import { ZipFile } from 'yazl';
+import { retainedRevisionLimit } from './deployments.js';
 import {
   boundedBytes, openArchive, openArchiveStream, PackagePaths, problem, readArchiveEntry,
 } from './deployment/packages.js';
@@ -27,6 +28,9 @@ const slugPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const usernamePattern = /^[a-z0-9][a-z0-9_.-]{2,31}$/i;
 const passwordHash = /^[0-9a-f]{32}:[0-9a-f]{64}$/;
 const transientTables = ['sessions', 'api_tokens', 'pairing_codes', 'oauth_codes', 'oauth_tokens', 'mcp_upload_tickets', 'webcat_uploads'];
+const revisionHistoryTable = 'webcat_app_revisions';
+const deployTokensTable = 'webcat_deploy_tokens';
+const optionalTables = [revisionHistoryTable, deployTokensTable];
 
 type Options = { dataDir: string; dataRoot: string; pinRevisions: () => () => void };
 type BackupFile = { archivePath: string; diskPath: string; size: number };
@@ -51,8 +55,12 @@ async function cleanTemporary(path: string) {
   }
 }
 
-function schema(db: DatabaseSync): string {
-  return JSON.stringify(db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all());
+function schema(db: DatabaseSync) {
+  return db.prepare('SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name').all();
+}
+
+function hasTable(rows: ReturnType<typeof schema>, name: string): boolean {
+  return rows.some(row => row.type === 'table' && row.name === name);
 }
 
 function backupRows(db: DatabaseSync): Revision[] {
@@ -63,15 +71,14 @@ async function snapshot(source: DatabaseSync, destination: string): Promise<Revi
   await backup(source, destination);
   const copy = new DatabaseSync(destination, { allowExtension: false });
   try {
+    const rows = schema(copy);
+    const retained = hasTable(rows, revisionHistoryTable)
+      ? `SELECT revision_id FROM ${revisionHistoryTable}`
+      : 'SELECT active FROM webcat_apps UNION SELECT previous FROM webcat_apps WHERE previous IS NOT NULL';
     copy.exec('PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON; BEGIN IMMEDIATE;');
     for (const table of transientTables) copy.exec(`DELETE FROM ${table}`);
-    copy.exec(`
-      DELETE FROM webcat_revisions WHERE id NOT IN (
-        SELECT active FROM webcat_apps UNION SELECT previous FROM webcat_apps WHERE previous IS NOT NULL
-      );
-      COMMIT;
-      VACUUM;
-    `);
+    if (hasTable(rows, deployTokensTable)) copy.exec(`DELETE FROM ${deployTokensTable}`);
+    copy.exec(`DELETE FROM webcat_revisions WHERE id NOT IN (${retained}); COMMIT; VACUUM;`);
     return backupRows(copy);
   } finally {
     copy.close();
@@ -298,12 +305,17 @@ function validatePath(path: unknown): path is string {
   return new PackagePaths().add(path, false) === path;
 }
 
-function validateDatabase(file: string, expectedSchema: string, files: Map<string, RevisionFiles>) {
+function validateDatabase(file: string, expectedSchema: ReturnType<typeof schema>, files: Map<string, RevisionFiles>): boolean {
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(file, { readOnly: true, allowExtension: false, defensive: true });
     db.exec('PRAGMA trusted_schema = OFF;');
-    if (schema(db) !== expectedSchema) throw invalidBackup('The backup database schema is incompatible with this WebCat version.');
+    const actual = schema(db);
+    const missing = optionalTables.filter(table => !hasTable(actual, table));
+    const compatible = expectedSchema.filter(row => !missing.includes(String(row.tbl_name)));
+    if (JSON.stringify(actual) !== JSON.stringify(compatible)) {
+      throw invalidBackup('The backup database schema is incompatible with this WebCat version.');
+    }
     if (db.prepare('PRAGMA integrity_check(1)').get()?.integrity_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get()) {
       throw invalidBackup('The backup database failed an integrity check.');
     }
@@ -338,6 +350,9 @@ function validateDatabase(file: string, expectedSchema: string, files: Map<strin
     }
     const used = new Set<string>();
     const reserved = new Set(db.prepare('SELECT slug FROM webcat_reserved_slugs').all().map(row => row.slug));
+    const history = hasTable(actual, revisionHistoryTable)
+      ? db.prepare(`SELECT revision_id FROM ${revisionHistoryTable} WHERE slug = ?`)
+      : undefined;
     for (const row of db.prepare('SELECT * FROM webcat_apps').iterate()) {
       const active = revisions.get(String(row.active));
       const previous = row.previous === null ? undefined : revisions.get(String(row.previous));
@@ -345,11 +360,21 @@ function validateDatabase(file: string, expectedSchema: string, files: Map<strin
         || typeof row.name !== 'string' || !row.name.trim() || row.name.length > 120
         || !positive(row.owner_id) || users.get(Number(row.owner_id)) !== row.owner_name || (row.enabled !== 0 && row.enabled !== 1)
         || !positive(row.updated_at) || Number(row.updated_at) > 8.64e15 || !positive(row.next_revision)
-        || !active || (row.previous !== null && (!previous || active.number === previous.number))
-        || Number(row.next_revision) <= Math.max(active.number, previous?.number ?? 0)) {
+        || !active || (row.previous !== null && (!previous || active.number === previous.number))) {
         throw invalidBackup('The backup contains invalid application metadata.');
       }
-      for (const item of previous ? [active, previous] : [active]) {
+      const retained = history ? history.all(row.slug).map(({ revision_id }) => {
+        const revision = revisions.get(String(revision_id));
+        if (!revision) throw invalidBackup('The backup references an unknown deployment revision.');
+        return revision;
+      }) : previous ? [active, previous] : [active];
+      const numbers = new Set(retained.map(revision => revision.number));
+      if (retained.length === 0 || retained.length > retainedRevisionLimit || numbers.size !== retained.length
+        || !retained.includes(active) || (previous && !retained.includes(previous))
+        || Number(row.next_revision) <= Math.max(...numbers)) {
+        throw invalidBackup('The backup contains invalid application revision history.');
+      }
+      for (const item of retained) {
         if (used.has(item.id)) throw invalidBackup('The backup reuses a deployment revision for multiple releases.');
         used.add(item.id);
       }
@@ -357,11 +382,22 @@ function validateDatabase(file: string, expectedSchema: string, files: Map<strin
     if (used.size !== revisions.size || revisions.size !== files.size) {
       throw invalidBackup('The backup includes deployment files without a matching application.');
     }
+    return hasTable(actual, deployTokensTable) && Boolean(db.prepare(`SELECT 1 FROM ${deployTokensTable} LIMIT 1`).get());
   } catch (error) {
     if (error instanceof Error && 'status' in error) throw error;
     throw invalidBackup('The backup database is damaged or cannot be opened.');
   } finally {
     db?.close();
+  }
+}
+
+function clearDeployTokens(file: string) {
+  const db = new DatabaseSync(file, { allowExtension: false, defensive: true });
+  try {
+    db.exec(`PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA secure_delete = ON;
+      DELETE FROM ${deployTokensTable}; VACUUM;`);
+  } finally {
+    db.close();
   }
 }
 
@@ -397,7 +433,8 @@ export function createBackups(db: DatabaseSync, options: Options) {
       const archive = join(directory, 'upload.zip');
       await readUpload(request, archive, needsSetupKey, validateSetupKey);
       const revisions = await unpackArchive(archive, directory);
-      validateDatabase(join(directory, databaseFile), schema(db), revisions);
+      const databasePath = join(directory, databaseFile);
+      if (validateDatabase(databasePath, schema(db), revisions)) clearDeployTokens(databasePath);
       await rm(archive);
       return directory;
     } catch (error) {

@@ -1,6 +1,6 @@
 # WebCat
 
-WebCat is a self-hosted dashboard for publishing static websites and progressive web apps (PWAs). Upload an HTML file, a ZIP, or a built folder from the dashboard, or publish from an MCP client. Each app has its own hostname and can be updated or rolled back without changing its address.
+WebCat is a self-hosted dashboard for publishing static websites and progressive web apps (PWAs). Upload an HTML file, a ZIP, or a built folder from the dashboard, publish from an MCP client, or ship updates from GitHub Actions. Each app has its own hostname and keeps the same address across revisions.
 
 ## Quick start with Docker Compose
 
@@ -74,13 +74,63 @@ On iPhone, open your HTTPS dashboard in Safari and choose **Share → Add to Hom
 
 1. Select **Deploy app** and choose an HTML file, ZIP, or built folder containing the HTML entry point and its assets. To try a first local deployment, save `<!doctype html><title>Hello WebCat</title><h1>Hello WebCat</h1>` as `index.html` and upload it.
 2. Choose a launch page if WebCat finds several. Name the app and choose its URL slug, such as `hello-web`. Turn on SPA routing for client-side routes that should fall back to the HTML page.
-3. Select **Open** to launch the app or **Copy link** to share its address. Use **Update** to replace the files at the same URL. WebCat keeps the previous revision available for rollback.
+3. Select **Open** to launch the full app in a new tab or window, or **Copy link** to share its address. Select **QR** to scan the full app’s link from a phone. Open the link in Safari on iOS or a browser that supports installing PWAs on Android, then use the browser’s Add to Home Screen or Install app option when available.
+4. Use **Update** to publish replacement files. Find the five most recent published revisions under **Manage → Revision history**. Select **Make live** beside a revision to switch versions at the same URL. A phone that installed the app may continue to show cached files until the app’s service worker updates them.
 
 Upload the static output from your framework. WebCat recognizes common output directories such as `dist`, `build`, and `out`. The upload limit is 100 MiB per package, 500 MiB after ZIP extraction, and 10,000 ZIP entries. Dashboard rows use a supported bundled manifest icon or favicon, with initials as a fallback. PWA installation and offline updates depend on the app’s manifest, service worker, and browser support. PWA installation requirements
 
 The Owner manages accounts under **Users**. Members can change their password under **Account**. All accounts can see the app catalog. Publishers can update, roll back, disable, or remove their own apps. The Owner can remove any app. If the Owner removes a user, their sessions and connections are revoked and their apps stay published until removed.
 
 Anyone who can reach a published app’s hostname can open it without a WebCat account. The hostname stays reserved after removal to protect future deployments from cached pages and service workers tied to that origin.
+
+## Deploy from GitHub Actions
+
+1. Create the app in WebCat, then open **Manage → GitHub Actions** for that app. Create a deploy token and copy the deployment URL. WebCat shows the token once. You can replace or revoke it from the same panel.
+2. In the app’s source repository, go to **Settings → Secrets and variables → Actions** and add repository secrets named `WEBCAT_DEPLOY_URL` and `WEBCAT_DEPLOY_TOKEN` using the values from WebCat. GitHub-hosted runners need to reach the dashboard’s HTTPS deployment URL. For a private installation, use a self-hosted runner that can reach that URL. Forward the `Authorization` header if you use a reverse proxy. GitHub Actions secrets
+3. Add the following workflow as `.github/workflows/deploy-webcat.yml` in the app repository. This example builds a Node-based app and deploys the contents of `dist/`. Change the branch, build commands, and output directory to match your app. Include `index.html` and its assets in the ZIP. If WebCat detects multiple launch pages, append `?entry=pages%2Fhome.html` to the deployment URL, using your URL-encoded launch page path as shown in the dashboard’s launch page picker.
+
+   ```yaml
+   name: Deploy to WebCat
+   on:
+     push:
+       branches: [main]
+     workflow_dispatch:
+
+   permissions:
+     contents: read
+
+   concurrency:
+     group: webcat-production
+
+   jobs:
+     deploy:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with:
+             persist-credentials: false
+         - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+           with:
+             node-version: '24'
+             cache: npm
+         - run: npm ci && npm run build
+         - name: Package static files
+           working-directory: dist
+           run: zip -qr "$RUNNER_TEMP/webcat-build.zip" .
+         - name: Publish a revision
+           env:
+             WEBCAT_DEPLOY_URL: ${{ secrets.WEBCAT_DEPLOY_URL }}
+             WEBCAT_DEPLOY_TOKEN: ${{ secrets.WEBCAT_DEPLOY_TOKEN }}
+           run: |
+             status=$(printf 'header = "Authorization: Bearer %s"\n' "$WEBCAT_DEPLOY_TOKEN" |
+               curl --config - --proto '=https' --silent --show-error --fail-with-body \
+                 --output /dev/null --write-out '%{http_code}' \
+                 --request PUT --form "file=@$RUNNER_TEMP/webcat-build.zip" --url "$WEBCAT_DEPLOY_URL")
+             printf 'WebCat HTTP %s\n' "$status"
+             test "$status" = 200
+   ```
+
+Each successful run appears in the app’s revision history. WebCat serves the built files while GitHub Actions runs the build.
 
 ## HTTPS and DNS
 
@@ -157,8 +207,8 @@ The request IP is the immediate network peer by default. If you use Cloudflare T
 
 ## Back up, restore, and update
 
-- **Export a backup** — As the Owner, open **Backup** and select **Download backup ZIP**. The archive contains accounts and password hashes, app settings, and the current and previous revision files. Store it privately. Save your environment settings and proxy configuration separately.
-- **Restore a backup** — On a fresh server, choose **Restore from Backup** during setup. On an existing server, open **Backup** and select **Choose backup ZIP**. Confirm replacement of the active data. After WebCat restarts, sign in with an account from the backup and reconnect MCP clients. Allow disk space for the uploaded ZIP, the extracted files, and the existing data. The former data directory remains available on the server for recovery.
+- **Export a backup** — As the Owner, open **Backup** and select **Download backup ZIP**. The archive contains accounts and password hashes, app settings, and retained revision files. Store it privately. Save your environment settings and proxy configuration separately.
+- **Restore a backup** — On a fresh server, choose **Restore from Backup** during setup. On an existing server, open **Backup** and select **Choose backup ZIP**. Confirm replacement of the active data. After WebCat restarts, sign in with an account from the backup, reconnect MCP clients, and create fresh GitHub Actions deploy tokens. Allow disk space for the uploaded ZIP, the extracted files, and the existing data. The former data directory remains available on the server for recovery.
 - **Update the container** — With Compose, run `docker compose pull` and `docker compose up -d`. In Unraid, update WebCat from the Docker tab. Keep the same `/data` volume or appdata mapping. If you need a filesystem-level backup that includes activity history, stop the container before copying all of `/data`.
 
 ## Develop locally

@@ -7,9 +7,11 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import QRCode from 'qrcode';
 import { z } from 'zod';
 import { createAccounts } from './accounts.js';
 import { activityEvent, activityLevels, activitySources, createActivity } from './activity.js';
+import { createAutomation } from './automation.js';
 import { createBackups } from './backup.js';
 import { createDeployments } from './deployments.js';
 import { browserOnly, exactHost, handleError, httpError, noStore } from './http.js';
@@ -137,6 +139,7 @@ function startWebcat(instance: string | null) {
     isActiveUser: id => Boolean(accounts.getActor(id)),
   });
   const oauth = createOAuth(db, accounts, mcpUrl, { clientId: oauthClientId, clientSecret: oauthSecret, redirectUri: oauthRedirect });
+  const automation = createAutomation(db, { accounts, deploy, adminUrl });
   const backup = createBackups(db, { dataDir, dataRoot, pinRevisions: deploy.pinRevisions });
 
   const admin = express();
@@ -158,6 +161,7 @@ function startWebcat(instance: string | null) {
   admin.get('/healthz', (_req, res) => { res.type('text').send('ok'); });
   admin.use(exactHost(...adminOrigins.keys()));
   admin.use(activity.requests('dashboard'));
+  admin.put('/api/automation/apps/:slug/deploy', noStore, activityEvent('Deploy from GitHub Actions'), automation.deploy);
   admin.use('/api', noStore, browserOnly(req => adminOrigins.get(req.get('Host')?.toLowerCase() ?? '')), express.json({ limit: '32kb' }));
   admin.post('/api/backup/restore', activityEvent('Restore backup'), async (req, res) => {
     const initial = !accounts.hasOwner();
@@ -197,6 +201,8 @@ function startWebcat(instance: string | null) {
   };
   const createInput = z.object({ ...appFields, name: z.string().trim().min(1).max(120).optional(), slug: z.string().trim().min(1).max(63).optional() });
   const updateInput = z.object({ ...appFields, expectedRevision: z.number().int().positive().optional() });
+  const activateInput = z.object({ expectedRevision: z.number().int().positive().optional() });
+  const revisionNumber = z.string().regex(/^[1-9]\d*$/).transform(Number).pipe(z.number().int().positive());
   admin.get('/api/config', (req, res) => {
     const connectionUrl = mcpLanUrl && req.headers.host?.toLowerCase() === adminLanUrl?.host ? mcpLanUrl : mcpUrl;
     const mcpUsesLan = connectionUrl === mcpLanUrl;
@@ -227,6 +233,30 @@ function startWebcat(instance: string | null) {
     res.status(201).json(app);
   });
   admin.get('/api/apps/:slug', (req, res) => { res.json(deploy.get(res.locals.actor, req.params.slug)); });
+  admin.get('/api/apps/:slug/install', (req, res) => {
+    const app = deploy.get(res.locals.actor, req.params.slug);
+    if (!app.enabled) throw httpError(404, 'Publish this app before using its install link.');
+    res.json({ url: app.openUrl, qrUrl: `/api/apps/${app.slug}/install-qr` });
+  });
+  admin.get('/api/apps/:slug/install-qr', async (req, res) => {
+    const app = deploy.get(res.locals.actor, req.params.slug);
+    if (!app.enabled) throw httpError(404, 'Publish this app before using its install link.');
+    const png = await QRCode.toBuffer(app.openUrl, { width: 320, errorCorrectionLevel: 'M' });
+    res.type('png').send(png);
+  });
+  admin.get('/api/apps/:slug/revisions', (req, res) => {
+    res.json({ revisions: deploy.listRevisions(res.locals.actor, req.params.slug) });
+  });
+  admin.post('/api/apps/:slug/revisions/:revision/activate', activityEvent('Activate revision'), (req, res) => {
+    const revision = parsed(revisionNumber, req.params.revision);
+    const { expectedRevision } = parsed(activateInput, req.body ?? {});
+    const app = deploy.activateRevision(res.locals.actor, req.params.slug, revision, expectedRevision);
+    res.locals.activity.app = app.slug;
+    res.json(app);
+  });
+  admin.get('/api/apps/:slug/deploy-token', automation.getToken);
+  admin.post('/api/apps/:slug/deploy-token', activityEvent('Create deploy token'), automation.createToken);
+  admin.delete('/api/apps/:slug/deploy-token', activityEvent('Revoke deploy token'), automation.revokeToken);
   admin.get('/api/apps/:slug/icon', async (req, res, next) => {
     const icon = await deploy.icon(req.params.slug);
     if (!icon) return res.sendStatus(404);

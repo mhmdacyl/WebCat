@@ -12,6 +12,7 @@ import { importPackage, indexNames, inspectInlineHtml, problem, type LaunchPage,
 
 const uploadLifetime = 30 * 60 * 1000;
 const retentionPeriod = 5 * 60 * 1000;
+export const retainedRevisionLimit = 5;
 const validSlug = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const validId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const iconCacheLimit = 256;
@@ -41,6 +42,7 @@ type App = {
   owner: string;
   owned: boolean;
   url: string;
+  openUrl: string;
   enabled: boolean;
   revision: number;
   canRollback: boolean;
@@ -74,6 +76,7 @@ type Staged = {
   request_key: string | null;
   receipt: string | null;
 };
+type Revision = { id: string; number: number; size: number };
 
 function statOrMissing(path: string) {
   try {
@@ -117,12 +120,26 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     );
     CREATE TABLE IF NOT EXISTS webcat_reserved_slugs (slug TEXT PRIMARY KEY);
     INSERT OR IGNORE INTO webcat_reserved_slugs (slug) SELECT slug FROM webcat_apps;
+    CREATE TABLE IF NOT EXISTS webcat_app_revisions (
+      slug TEXT NOT NULL REFERENCES webcat_apps(slug) ON DELETE CASCADE,
+      revision_id TEXT NOT NULL UNIQUE REFERENCES webcat_revisions(id),
+      PRIMARY KEY (slug, revision_id)
+    );
+    INSERT OR IGNORE INTO webcat_app_revisions (slug, revision_id) SELECT slug, active FROM webcat_apps;
+    INSERT OR IGNORE INTO webcat_app_revisions (slug, revision_id) SELECT slug, previous FROM webcat_apps WHERE previous IS NOT NULL;
   `);
 
   const bySlug = db.prepare('SELECT a.*, r.number, r.root, r.entry, r.size, r.spa FROM webcat_apps a JOIN webcat_revisions r ON a.active = r.id WHERE a.slug = ?');
   const all = db.prepare('SELECT a.*, r.number, r.root, r.entry, r.size, r.spa FROM webcat_apps a JOIN webcat_revisions r ON a.active = r.id ORDER BY a.updated_at DESC, a.slug');
   const reservedSlug = db.prepare('SELECT 1 FROM webcat_reserved_slugs WHERE slug = ?');
   const upload = db.prepare('SELECT * FROM webcat_uploads WHERE id = ?');
+  const history = db.prepare(`
+    SELECT r.id, r.number, r.size FROM webcat_app_revisions a
+    JOIN webcat_revisions r ON r.id = a.revision_id WHERE a.slug = ? ORDER BY r.number DESC
+  `);
+  const addRevision = db.prepare('INSERT INTO webcat_app_revisions (slug, revision_id) VALUES (?, ?)');
+  const detachRevision = db.prepare('DELETE FROM webcat_app_revisions WHERE revision_id = ?');
+  const retireRevision = db.prepare('UPDATE webcat_revisions SET retired_at = ? WHERE id = ?');
   const iconCache = new Map<string, ReturnType<typeof findHostedIcon>>();
   const longHostSlugs = new Map<string, string>();
 
@@ -181,6 +198,7 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
       owner: row.owner_name,
       owned: isOwner,
       url: shareAppUrl(row.slug),
+      openUrl: isolatedAppUrl(row.slug),
       enabled: row.enabled === 1,
       revision: row.number,
       canRollback: isOwner && row.previous !== null,
@@ -200,6 +218,16 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     } catch (error) {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw error;
+    }
+  }
+
+  function revisionsFor(slug: string): Revision[] {
+    return history.all(slug) as Revision[];
+  }
+
+  function checkExpectedRevision(row: Row, expectedRevision: number | undefined) {
+    if (expectedRevision !== undefined && row.number !== expectedRevision) {
+      throw problem(409, 'The application changed since you last viewed it. Refresh and try again.');
     }
   }
 
@@ -303,16 +331,14 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
         if (stored.receipt) {
           if (stored.request_key !== requestKey) throw problem(409, 'This upload has already been published.');
           const receipt = JSON.parse(stored.receipt) as App;
-          return { ...receipt, url: shareAppUrl(receipt.slug) };
+          return { ...receipt, url: shareAppUrl(receipt.slug), openUrl: isolatedAppUrl(receipt.slug) };
         }
         const pages = JSON.parse(stored.pages) as LaunchPage[];
         const page = entry === undefined && pages.length === 1 ? pages[0] : pages.find(candidate => candidate.path === entry);
         if (!page) throw problem(400, 'Choose a launch page from the upload.');
 
         const previous = replaceSlug === undefined ? undefined : owned(actor, replaceSlug);
-        if (previous && expectedRevision !== undefined && previous.number !== expectedRevision) {
-          throw problem(409, 'The application changed since you last viewed it. Refresh and try again.');
-        }
+        if (previous) checkExpectedRevision(previous, expectedRevision);
         const name = cleanName(options.name ?? previous?.name ?? page.name ?? '');
         if (!name || name.length > 120) throw problem(400, 'Enter an app name of up to 120 characters.');
         const slug = previous?.slug ?? options.slug ?? name.toLowerCase().normalize('NFKD').replace(/\p{Mark}/gu, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 55).replace(/-$/, '');
@@ -329,14 +355,22 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
         moved = true;
         db.prepare('INSERT INTO webcat_revisions (id, number, root, entry, size, spa) VALUES (?, ?, ?, ?, ?, ?)')
           .run(uploadId, revision, page.root, launch, stored.size, spa);
-        if (previous) {
-          if (previous.previous) db.prepare('UPDATE webcat_revisions SET retired_at = ? WHERE id = ?').run(now, previous.previous);
-          db.prepare('UPDATE webcat_apps SET name = ?, updated_at = ?, active = ?, previous = ?, next_revision = ? WHERE slug = ?')
-            .run(name, now, uploadId, previous.active, revision + 1, slug);
-        } else {
+        if (!previous) {
           db.prepare('INSERT INTO webcat_reserved_slugs (slug) VALUES (?)').run(slug);
           db.prepare('INSERT INTO webcat_apps (slug, name, owner_id, owner_name, enabled, updated_at, active, next_revision) VALUES (?, ?, ?, ?, 1, ?, ?, ?)')
             .run(slug, name, actor.id, actor.username, now, uploadId, revision + 1);
+        }
+        addRevision.run(slug, uploadId);
+        if (previous) {
+          const published = revisionsFor(slug);
+          const retained = published.slice(0, retainedRevisionLimit);
+          for (const obsolete of published.slice(retainedRevisionLimit)) {
+            detachRevision.run(obsolete.id);
+            retireRevision.run(now, obsolete.id);
+          }
+          const prior = retained.some(item => item.id === previous.active) ? previous.active : retained[1]?.id ?? null;
+          db.prepare('UPDATE webcat_apps SET name = ?, updated_at = ?, active = ?, previous = ?, next_revision = ? WHERE slug = ?')
+            .run(name, now, uploadId, prior, revision + 1, slug);
         }
         const result = present(actor, app(slug));
         db.prepare('UPDATE webcat_uploads SET request_key = ?, receipt = ? WHERE id = ?')
@@ -360,20 +394,48 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     return present(actor, app(slug));
   }
 
-  function rollback(actor: Actor, slug: string): App {
+  function listRevisions(actor: Actor, slug: string) {
     const row = owned(actor, slug);
-    if (!row.previous) throw problem(409, 'This application has no previous revision.');
+    return revisionsFor(slug).map(revision => ({
+      revision: revision.number, size: revision.size, active: revision.id === row.active,
+    }));
+  }
+
+  function activate(actor: Actor, row: Row, revisionId: string): App {
+    if (row.active === revisionId) return present(actor, row);
     db.prepare('UPDATE webcat_apps SET active = ?, previous = ?, updated_at = ? WHERE slug = ?')
-      .run(row.previous, row.active, Date.now(), slug);
-    return present(actor, app(slug));
+      .run(revisionId, row.active, Date.now(), row.slug);
+    return present(actor, app(row.slug));
+  }
+
+  function activateRevision(actor: Actor, slug: string, revision: number, expectedRevision?: number): App {
+    return transact(() => {
+      const row = owned(actor, slug);
+      checkExpectedRevision(row, expectedRevision);
+      const target = revisionsFor(slug).find(item => item.number === revision);
+      if (!target) throw problem(404, 'That application revision is no longer available.');
+      return activate(actor, row, target.id);
+    });
+  }
+
+  function rollback(actor: Actor, slug: string): App {
+    return transact(() => {
+      const row = owned(actor, slug);
+      if (!row.previous) throw problem(409, 'This application has no previous revision.');
+      return activate(actor, row, row.previous);
+    });
   }
 
   function remove(actor: Actor, slug: string) {
     transact(() => {
       const row = app(slug);
       if (row.owner_id !== actor.id && actor.role !== 'owner') throw problem(403, 'Only the publisher or WebCat Owner can remove this application.');
+      const now = Date.now();
+      for (const revision of revisionsFor(slug)) {
+        detachRevision.run(revision.id);
+        retireRevision.run(now, revision.id);
+      }
       db.prepare('DELETE FROM webcat_apps WHERE slug = ?').run(slug);
-      db.prepare('UPDATE webcat_revisions SET retired_at = ? WHERE id IN (?, ?)').run(Date.now(), row.active, row.previous);
     });
   }
 
@@ -443,6 +505,8 @@ export function createDeployments(db: DatabaseSync, settings: Settings) {
     setState,
     rollback,
     remove,
+    listRevisions,
+    activateRevision,
     apps,
     pinRevisions() {
       revisionPins++;

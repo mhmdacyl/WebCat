@@ -302,12 +302,15 @@ function appStatus(app) {
   return element('span', app.enabled ? 'Published' : 'Disabled', `app-state${app.enabled ? '' : ' disabled'}`);
 }
 
-function openAppLink(app) {
-  const url = app.enabled ? publicUrl(app.url) : null;
+function externalLink(text, url, className = 'button') {
+  return Object.assign(element('a', text, className), { href: url, rel: 'noopener noreferrer', target: '_blank' });
+}
+
+function openAppLink(app, address = app.openUrl) {
+  const url = app.enabled ? publicUrl(address) ?? publicUrl(app.url) : null;
   if (!url) return null;
-  const link = element('a', 'Open', 'button launch-app');
-  Object.assign(link, { href: url, rel: 'noopener noreferrer', target: '_blank' });
-  link.setAttribute('aria-label', `Open ${app.name} in a new tab`);
+  const link = externalLink('Open', url, 'button launch-app');
+  link.setAttribute('aria-label', `Open ${app.name} in a new window or tab`);
   return link;
 }
 
@@ -401,10 +404,16 @@ function appRow(app) {
   if (open) controls.append(open);
   else if (app.owned) controls.append(appAction('Manage', app, manageApp));
   else if (app.canRemove) controls.append(appAction('Remove', app, removeApp, 'danger'));
-  const copyLink = action('Copy link', () => void copyAppLink(open?.href), 'copy-app-link');
+  const shareUrl = app.enabled ? publicUrl(app.url) : null;
+  const copyLink = action('Copy link', () => void copyAppLink(shareUrl), 'copy-app-link');
   copyLink.setAttribute('aria-label', `Copy link for ${app.name}`);
-  copyLink.disabled = !open;
-  controls.append(copyLink);
+  copyLink.disabled = !shareUrl;
+  const qr = action('QR', () => showAppQr(app), 'app-qr-button');
+  qr.setAttribute('aria-label', `Show QR code for ${app.name}`);
+  qr.setAttribute('aria-haspopup', 'dialog');
+  qr.title = 'Show QR code';
+  qr.disabled = !open;
+  controls.append(copyLink, qr);
   const revision = element('span', undefined, 'app-revision');
   revision.append(element('span', 'Revision ', 'sr-only'), String(app.revision));
   row.append(identity, appStatus(app), revision, controls);
@@ -463,7 +472,7 @@ function openDialog(title, content, confirm, submit, danger = false) {
   feedback(byId('dialog-status'));
   dialogTask = submit;
   if (!dialog.open) dialog.showModal();
-  const focus = byId('dialog-fields').querySelector('input:not([type=checkbox]), select, button') || byId('dialog-cancel');
+  const focus = byId('dialog-fields').querySelector('input:not([type=checkbox]), select, button, a[href]') || byId('dialog-cancel');
   if (document.activeElement !== focus) focus.focus();
 }
 
@@ -473,6 +482,45 @@ function setDialogBusy(busy) {
   byId('dialog-close').disabled = busy;
   byId('dialog-cancel').disabled = busy;
   byId('dialog-confirm').disabled = busy;
+}
+
+function loadAppDialog(title, path, render) {
+  const loading = element('p', 'Loading…');
+  openDialog(title, [loading]);
+  const stillOpen = () => dialog.open && byId('dialog-fields').contains(loading);
+  void request(path).then((result) => {
+    if (stillOpen()) render(result);
+  }).catch((error) => {
+    if (!stillOpen()) return;
+    loading.remove();
+    displayError(byId('dialog-status'), error);
+  });
+}
+
+function showAppQr(app) {
+  const title = `QR code for ${app.name}`;
+  loadAppDialog(title, `/apps/${encodeURIComponent(app.slug)}/install`, ({ url, qrUrl }) => {
+    const direct = publicUrl(url);
+    const imageUrl = typeof qrUrl === 'string' && new URL(qrUrl, window.location.origin);
+    if (!direct || !imageUrl || imageUrl.origin !== window.location.origin) throw new Error('WebCat could not load the QR code.');
+
+    const image = element('img', undefined, 'app-qr-image');
+    image.alt = `QR code to open ${app.name}`;
+    const hostname = new URL(direct).hostname;
+    const local = hostname === 'localhost' || hostname.endsWith('.localhost');
+    const note = element('p', local
+      ? 'This app’s address works on this computer. Configure a hosting domain before scanning from another device.'
+      : 'Scan the QR code to open the full app on another device.');
+    const install = element('p', 'To install, open the full app and choose Install app or Add to Home Screen if your browser offers it.');
+    const controls = element('div', undefined, 'manage-options');
+    controls.append(openAppLink(app, direct));
+    image.addEventListener('error', () => {
+      image.hidden = true;
+      note.textContent = 'The QR code could not load. Use Open to launch the full app.';
+    }, { once: true });
+    image.src = imageUrl.href;
+    openDialog(title, [note, image, install, controls]);
+  });
 }
 
 function selectPackage(app) {
@@ -564,17 +612,78 @@ function manageApp(app) {
       void loadApps();
     });
   }));
-  if (app.canRollback) {
-    actions.append(action('Roll back', () => {
-      confirmDialog(`Roll back ${app.name}?`, 'The previous revision will become active at the same URL.', 'Roll back', async () => {
-        await request(`${path}/rollback`, 'POST');
-        notify(`Rolled back ${app.name}.`);
-        void loadApps();
-      });
-    }));
-  }
+  actions.append(action('Revision history', () => showRevisionHistory(app)), action('GitHub Actions', () => showGitHubActions(app)));
   if (app.canRemove) actions.append(action('Remove app', () => removeApp(app), 'danger'));
   openDialog(`Manage ${app.name}`, [actions]);
+}
+
+function showRevisionHistory(app) {
+  const path = `/apps/${encodeURIComponent(app.slug)}/revisions`;
+  const title = `Revision history for ${app.name}`;
+  loadAppDialog(title, path, ({ revisions }) => {
+    const list = element('ul', undefined, 'rows revision-list');
+    const expectedRevision = revisions.find(item => item.active)?.revision ?? app.revision;
+    for (const item of revisions) {
+      const row = element('li');
+      const label = element('div', undefined, 'row-label');
+      label.append(element('strong', `Revision ${item.revision}`), element('small', formatSize(item.size)));
+      row.append(label);
+      if (item.active) {
+        row.append(element('span', 'Live', 'app-state'));
+      } else {
+        const makeLive = action('Make live', () => void runDialogTask(async () => {
+          const updated = await request(`${path}/${item.revision}/activate`, 'POST', { expectedRevision });
+          apps = apps.map(current => current.slug === updated.slug ? updated : current);
+          renderApps();
+          notify(`Revision ${updated.revision} is live.`);
+          return () => showRevisionHistory(updated);
+        }));
+        makeLive.setAttribute('aria-label', `Make revision ${item.revision} live`);
+        row.append(makeLive);
+      }
+      list.append(row);
+    }
+    openDialog(title, revisions.length ? [list] : [element('p', 'No saved revisions.')]);
+  });
+}
+
+function showGitHubActions(app) {
+  const path = `/apps/${encodeURIComponent(app.slug)}/deploy-token`;
+  const title = `GitHub Actions for ${app.name}`;
+  loadAppDialog(title, path, (settings) => renderGitHubActions(app, title, path, settings));
+}
+
+function renderGitHubActions(app, title, path, { createdAt, deployUrl, token }) {
+  const url = element('code', deployUrl);
+  const urlRow = element('div', undefined, 'copy-row');
+  const copyUrl = action('Copy URL', () => void copy(url, 'deployment URL'));
+  urlRow.append(url, copyUrl);
+  const endpoint = element('div');
+  endpoint.append(element('strong', 'Deployment URL'), urlRow);
+  const content = [element('p', 'Save the deployment URL as WEBCAT_DEPLOY_URL in your GitHub Actions secrets.'), endpoint];
+  const controls = element('div', undefined, 'manage-options');
+  const create = action(createdAt ? 'Rotate token' : 'Create token', () => void runDialogTask(async () => {
+    const issued = await request(path, 'POST');
+    return () => renderGitHubActions(app, title, path, issued);
+  }), createdAt ? '' : 'primary');
+  controls.append(create);
+  if (createdAt) {
+    content.push(element('p', 'Rotating or revoking the token stops workflows that use it.'));
+    controls.append(action('Revoke token', () => {
+      confirmDialog(`Revoke the deployment token for ${app.name}?`, 'GitHub Actions will lose access to deploy this app.', 'Revoke token', async () => {
+        await request(path, 'DELETE');
+        notify('Deployment token revoked.');
+        return () => showGitHubActions(app);
+      }, true);
+    }, 'danger'));
+  }
+  if (token) {
+    const secret = element('div', undefined, 'secret');
+    showSecret(secret, 'Deployment token', 'Save this token as WEBCAT_DEPLOY_TOKEN. WebCat shows it only once.', token);
+    content.push(secret);
+  }
+  controls.append(externalLink('Setup guide', 'https://github.com/mhmdacyl/WebCat#deploy-from-github-actions'));
+  openDialog(title, [...content, controls]);
 }
 
 function removeApp(app) {
@@ -765,7 +874,7 @@ async function writeClipboard(text) {
   }
   const active = document.activeElement;
   const buffer = Object.assign(element('textarea', undefined, 'clipboard-buffer'), { value: text, readOnly: true, tabIndex: -1 });
-  document.body.append(buffer);
+  (dialog.open ? dialog : document.body).append(buffer);
   try {
     buffer.focus({ preventScroll: true });
     buffer.select();
@@ -892,18 +1001,20 @@ dialog.addEventListener('close', () => {
     wrapper.querySelector('input').value = '';
     setPasswordVisibility(wrapper, false);
   }
+  byId('dialog-fields').replaceChildren();
+  dialogTask = undefined;
 });
 for (const password of document.querySelectorAll('input[type=password]')) passwordField(password.closest('label'));
 document.addEventListener('reset', (event) => maskPasswordFields(event.target));
 
-byId('dialog-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (dialogBusy || !dialogTask) return;
+async function runDialogTask(task) {
+  if (dialogBusy || !task) return;
   setDialogBusy(true);
   feedback(byId('dialog-status'), 'Working…');
   try {
-    const next = await dialogTask();
+    const next = await task();
     setDialogBusy(false);
+    if (!dialog.open) return;
     if (next) next();
     else dialog.close();
   } catch (error) {
@@ -911,6 +1022,11 @@ byId('dialog-form').addEventListener('submit', async (event) => {
   } finally {
     setDialogBusy(false);
   }
+}
+
+byId('dialog-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  void runDialogTask(dialogTask);
 });
 
 byId('signin').addEventListener('submit', async (event) => {
