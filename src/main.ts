@@ -116,7 +116,13 @@ if (oauthSecret && (oauthSecret.length < 24 || new URL(oauthRedirect).protocol !
   throw new Error('ChatGPT OAuth requires a secret of at least 24 characters and an HTTPS redirect URI.');
 }
 
-const dashboardHtml = readFileSync(join(publicDir, 'index.html'), 'utf8').replaceAll('{{adminOrigin}}', adminUrl.origin);
+const dashboardAssets = createHash('sha256');
+for (const asset of ['app.css', 'workspace.css', 'app.js']) {
+  dashboardAssets.update(readFileSync(join(publicDir, asset)));
+}
+const dashboardHtml = readFileSync(join(publicDir, 'index.html'), 'utf8')
+  .replaceAll('{{adminOrigin}}', adminUrl.origin)
+  .replaceAll('{{assetVersion}}', dashboardAssets.digest('hex').slice(0, 16));
 const storage = createStorage(dataRoot);
 const activity = createActivity(dataRoot, configuration.WEBCAT_TRUSTED_PROXY_IPS);
 process.on('uncaughtExceptionMonitor', () => { activity.record({ source: 'server', event: 'Unhandled process error', level: 'error' }); });

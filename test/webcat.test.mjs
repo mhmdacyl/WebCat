@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -121,6 +121,10 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
   assert.equal((await requestAtPort(adminPort, '192.168.50.10', '/', { Host: '192.168.50.10:8787' })).status, 404);
 
   await t.test('the dashboard serves install and share metadata and PNGs before sign-in', async () => {
+    const hash = createHash('sha256');
+    const assets = ['app.css', 'workspace.css', 'app.js'];
+    for (const asset of assets) hash.update(await readFile(join('public', asset)));
+    const version = hash.digest('hex').slice(0, 16);
     for (const path of ['/', '/index.html']) {
       const page = await fetch(`${admin}${path}`, { headers: {
         'X-Forwarded-Host': 'unrelated.example.test', 'X-Forwarded-Proto': 'https',
@@ -130,6 +134,9 @@ test('Docker entry point hosts PWA revisions and honors account ownership on das
       assert.ok(directives.includes("manifest-src 'self'"));
       const nodes = [parse(await page.text())];
       for (const node of nodes) nodes.push(...(node.childNodes ?? []));
+      const dashboardAssets = nodes.flatMap(node => (node.attrs ?? []).map(attr => attr.value))
+        .filter(value => assets.some(asset => value.startsWith(`/${asset}?`)));
+      assert.deepEqual(dashboardAssets, assets.map(asset => `/${asset}?v=${version}`));
       const tags = nodes.filter(node => node.tagName === 'link' || node.tagName === 'meta')
         .map(node => Object.fromEntries(node.attrs.map(({ name, value }) => [name, value])));
       assert.equal(tags.find(tag => tag.rel === 'manifest')?.href, '/webcat.webmanifest');
